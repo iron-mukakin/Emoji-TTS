@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Irodori-TTS training and inference codebase"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 dependencies = [
     "dacvae",
     "datasets>=3.0.0",
@@ -26,6 +26,7 @@ dependencies = [
     "torch>=2.10.0,<2.11",
     "torchaudio>=2.10.0,<2.11",
     "torchcodec>=0.10.0,<0.11",
+    "torchdata>=0.11.0",
     "transformers>=5.12.1,<6",
     "tqdm>=4.67.3",
     "wandb>=0.17.0",
@@ -38,6 +39,7 @@ quantization = [
     "torchao>=0.16.0,<0.17.0",
 ]
 dev = [
+    "pytest>=8.0",
     "ruff>=0.9.0",
 ]
 
@@ -54,12 +56,16 @@ name = "pytorch-cu130"
 url = "https://download.pytorch.org/whl/cu130"
 explicit = true
 
-[tool.setuptools]
-packages = ["irodori_tts"]
+[tool.setuptools.packages.find]
+include = ["irodori_tts*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = [

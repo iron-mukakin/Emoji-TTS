@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import subprocess
@@ -45,18 +46,18 @@ from lora_merge import (
     peek_adapter_version,
 )
 
-from irodori_tts.quantization import (
+from irodori_tts.legacy_v4.quantization import (
     DEFAULT_INT4_GROUP_SIZE,
     INT4_GROUP_SIZES,
     QUANTIZATION_CLI_CHOICES,
     QUANTIZATION_PROFILES,
 )
-from irodori_tts.quantize_checkpoint import (
+from irodori_tts.legacy_v4.quantize_checkpoint import (
     default_output_path,
     quantize_checkpoint,
 )
 
-from irodori_tts.inference_runtime import (
+from irodori_tts.legacy_v4.inference_runtime import (
     RuntimeKey,
     SamplingRequest,
     clear_cached_runtime,
@@ -67,8 +68,17 @@ from irodori_tts.inference_runtime import (
     save_wav,
 )
 
+# v5ランタイム（上流由来）。ckpt の版数でディスパッチし、v4以前は legacy_v4 側を使う。
+# 上流のキャッシュ（irodori_tts.inference_runtime 内部）は独立で、legacy とは共有しない。
+from irodori_tts.inference_runtime import (
+    RuntimeKey as V5RuntimeKey,
+    SamplingRequest as V5SamplingRequest,
+    clear_cached_runtime as clear_v5_runtime,
+    get_cached_runtime as get_v5_cached_runtime,
+    save_wav as save_wav_v5,
+)
 from irodori_tts import model_version
-from irodori_tts.gradio_emoji_palette import EMOJI_PALETTE_CSS, build_emoji_palette
+from irodori_tts.legacy_v4.gradio_emoji_palette import EMOJI_PALETTE_CSS, build_emoji_palette
 
 import dataset_tools
 
@@ -226,7 +236,7 @@ def _run_create_speaker(
     # get_cached_runtime() による暗黙の再ロードを防止する。
     # キャッシュ未ロードの場合はエラーを返す。
     # キャッシュ済みの場合は codec_repo も含めてそのまま流用する。
-    from irodori_tts.inference_runtime import _RUNTIME_CACHE_KEY, _RUNTIME_CACHE_VALUE
+    from irodori_tts.legacy_v4.inference_runtime import _RUNTIME_CACHE_KEY, _RUNTIME_CACHE_VALUE
     _cached_runtime = _RUNTIME_CACHE_VALUE
     _cached_key = _RUNTIME_CACHE_KEY
 
@@ -502,7 +512,7 @@ def _model_version_label(model_cfg) -> str:
 def _detect_model_version_from_runtime() -> tuple[str, str, int] | None:
     """キャッシュ済み runtime からモデルバージョン情報を取得する。
     戻り値: (version_label, codec_repo, latent_dim) または None"""
-    from irodori_tts.inference_runtime import _RUNTIME_CACHE_VALUE
+    from irodori_tts.legacy_v4.inference_runtime import _RUNTIME_CACHE_VALUE
     runtime = _RUNTIME_CACHE_VALUE
     if runtime is None:
         return None
@@ -518,7 +528,7 @@ def _runtime_condition_flags() -> tuple[bool, bool]:
     ignores speaker/reference conditioning"）は speaker_enabled=False になる。
     v4系は caption+speaker の両方が True（参照音声・キャプション併用可）。
     """
-    from irodori_tts.inference_runtime import _RUNTIME_CACHE_VALUE
+    from irodori_tts.legacy_v4.inference_runtime import _RUNTIME_CACHE_VALUE
 
     runtime = _RUNTIME_CACHE_VALUE
     if runtime is None:
@@ -580,7 +590,7 @@ def _validate_lora_compat_ui(lora_adapter: str) -> str:
     if adapter_st_path.is_file():
         try:
             from safetensors import safe_open as _safe_open
-            from irodori_tts.inference_runtime import _RUNTIME_CACHE_VALUE
+            from irodori_tts.legacy_v4.inference_runtime import _RUNTIME_CACHE_VALUE
             runtime = _RUNTIME_CACHE_VALUE
             expected_patched = ldim * int(runtime.model_cfg.latent_patch_size)
 
@@ -701,29 +711,46 @@ def _resolve_checkpoint_path_infer(raw_checkpoint: str) -> str:
         return checkpoint
     raise ValueError(f"サポートされていないファイル形式: {suffix}")
 
-def _peek_latent_dim_from_checkpoint(checkpoint_path: str) -> int | None:
-    """チェックポイントを軽量に読み取りlatent_dimを返す。失敗時はNone。"""
+def _peek_checkpoint_config(checkpoint_path: str) -> dict | None:
+    """チェックポイントを軽量に読み取り、埋め込まれたモデル設定dictを返す。失敗時はNone。
+    （モデル本体はロードしない。UIの版数ディスパッチ用。）"""
     try:
-        from pathlib import Path as _Path
-        import json as _json
-        p = _Path(checkpoint_path)
+        p = Path(checkpoint_path)
         if p.suffix.lower() == ".safetensors":
             from safetensors import safe_open as _safe_open
             with _safe_open(str(p), framework="pt", device="cpu") as h:
                 meta = h.metadata() or {}
             cfg_raw = meta.get("config_json")
             if cfg_raw:
-                cfg = _json.loads(cfg_raw)
-                return int(cfg["latent_dim"])
+                return json.loads(cfg_raw)
         else:
             import torch as _torch
             ckpt = _torch.load(str(p), map_location="cpu", weights_only=True)
             model_cfg = ckpt.get("model_config", {})
-            if "latent_dim" in model_cfg:
-                return int(model_cfg["latent_dim"])
+            if model_cfg:
+                return dict(model_cfg)
     except Exception:
         pass
     return None
+
+
+def _peek_latent_dim_from_checkpoint(checkpoint_path: str) -> int | None:
+    """チェックポイントを軽量に読み取りlatent_dimを返す。失敗時はNone。"""
+    try:
+        cfg = _peek_checkpoint_config(checkpoint_path)
+        if cfg is not None and "latent_dim" in cfg:
+            return int(cfg["latent_dim"])
+    except Exception:
+        pass
+    return None
+
+
+def _peek_model_version_from_checkpoint(checkpoint_path: str) -> str | None:
+    """チェックポイント設定からモデル世代（v1〜v5）を判定する。判定不能ならNone。
+    v5と判定された場合のみ上流v5ランタイムへディスパッチする（infer.pyと同じ規則）。"""
+    cfg = _peek_checkpoint_config(checkpoint_path)
+    info = model_version.classify_model_version(cfg)
+    return info.key if info is not None else None
 
 def _build_runtime_key(checkpoint, model_device, model_precision, codec_device, codec_precision, enable_watermark, lora_adapter="（なし）", codec_repo="Aratako/Semantic-DACVAE-Japanese-32dim"):
     checkpoint_path = _resolve_checkpoint_path_infer(checkpoint)
@@ -747,10 +774,51 @@ def _build_runtime_key(checkpoint, model_device, model_precision, codec_device, 
         lora_path=lora_path,
     )
 
-def _load_model(checkpoint, model_device, model_precision, codec_device, codec_precision, enable_watermark, lora_adapter="（なし）") -> tuple[str, str, bool, bool]:
-    """モデルをロードしてステータス・自動選択codec_repo・(caption_enabled, pure_voice_design)を返す。"""
+def _load_model_v5(checkpoint, model_device, model_precision, codec_device, codec_precision,
+                   split_rare_tokens=False) -> tuple[str, str]:
+    """v5チェックポイントを上流v5ランタイムでロードする。戻り値: (status_text, codec_repo)。
+
+    フォーク拡張: 上流gradioは単一入口だが、フォークはv4以前と共存するため
+    版数ディスパッチのv5側として使う。ウォーターマークは上流仕様どおり
+    利用可能な場合に自動適用される。"""
+    info = model_version.version_info("v5")
+    checkpoint_path = _resolve_checkpoint_path_infer(str(checkpoint).strip())
+    key = V5RuntimeKey(
+        checkpoint=checkpoint_path,
+        model_device=str(model_device),
+        codec_repo=info.codec_repo,
+        model_precision=str(model_precision),
+        codec_device=str(codec_device),
+        codec_precision=str(codec_precision),
+        split_rare_tokens=bool(split_rare_tokens),
+    )
+    _, reloaded = get_v5_cached_runtime(key)
+    status = "モデルを読み込みました" if reloaded else "モデルは既にロード済みです（再利用）"
+    status_text = (
+        f"{status}\n"
+        f"checkpoint: {key.checkpoint}"
+        f"\nモデルバージョン: {info.label} (latent_dim={info.latent_dim})\n"
+        f"model_device: {key.model_device} / {key.model_precision}\n"
+        f"codec_device: {key.codec_device} / {key.codec_precision}\n"
+        f"codec_repo: {key.codec_repo}"
+        "\nwatermark: SilentCipher（v5ランタイムは利用可能な場合自動適用）"
+        "\ncaption: voice/style分割 / inline tags / continuation 対応"
+    )
+    return status_text, key.codec_repo
+
+
+def _load_model(checkpoint, model_device, model_precision, codec_device, codec_precision, enable_watermark, lora_adapter="（なし）", split_rare_tokens=False) -> tuple[str, str, bool, bool, bool]:
+    """モデルをロードしてステータス・自動選択codec_repo・(caption_enabled, pure_voice_design, is_v5)を返す。"""
     # ロード前にlatent_dimを先読みして正しいcodec_repoを決定する
     _raw_cp = _resolve_checkpoint_path_infer(str(checkpoint).strip())
+    # ckpt設定から版数を判定し、v5は上流v5ランタイムへディスパッチする（infer.pyと同じ規則）
+    if _peek_model_version_from_checkpoint(_raw_cp) == "v5":
+        status_text, auto_codec = _load_model_v5(
+            checkpoint, model_device, model_precision,
+            codec_device, codec_precision, split_rare_tokens,
+        )
+        # v5は上流UIのcaption欄を使うため、legacyのVoiceDesign欄は隠す
+        return status_text, auto_codec, False, False, True
     _ldim_pre = _peek_latent_dim_from_checkpoint(_raw_cp)
     _initial_codec_repo = _codec_repo_for_latent_dim(_ldim_pre) if _ldim_pre is not None else "Aratako/Semantic-DACVAE-Japanese-32dim"
     runtime_key = _build_runtime_key(checkpoint, model_device, model_precision, codec_device, codec_precision, enable_watermark, lora_adapter, codec_repo=_initial_codec_repo)
@@ -789,10 +857,12 @@ def _load_model(checkpoint, model_device, model_precision, codec_device, codec_p
         f"{vd_line}"
         f"{lora_info}"
     )
-    return status_text, auto_codec_repo, caption_enabled, pure_voice_design
+    return status_text, auto_codec_repo, caption_enabled, pure_voice_design, False
 
 def _clear_runtime_cache() -> str:
+    # 両方のランタイムキャッシュ（legacy と v5）を解放する
     clear_cached_runtime()
+    clear_v5_runtime()
     return "モデルをメモリから解放しました"
 
 
@@ -846,21 +916,55 @@ def _run_generation(
     num_candidates: int = 1,
     multiline_mode: str = "デフォルト",
     silence_sec: float = 0.1,
+    # v5専用入力（v5チェックポイント時のみ使用。フォーク拡張: 版数ディスパッチ）
+    v5_voice_caption: str = "",
+    v5_style_caption: str = "",
+    v5_original_text: str = "",
+    v5_continuation_wav: object = None,
+    v5_max_seconds_raw: str = "",
+    v5_split_rare_tokens: bool = False,
+    v5_cfg_scale_voice: float = 3.0,
+    v5_cfg_scale_style: float = 5.0,
+    v5_cfg_scale_tag: float = 5.0,
 ) -> tuple[list[tuple[str, str]], str, str]:
     def stdout_log(msg: str) -> None:
         print(msg, flush=True)
 
-    # ロード済みモデルの codec_repo を優先使用（v1/v2 自動対応）
-    info = _detect_model_version_from_runtime()
-    auto_codec_repo = (
-        info[1] if info is not None
-        else _codec_repo_for_latent_dim(32)  # フォールバック: v2
-    )
-    runtime_key = _build_runtime_key(
-        checkpoint, model_device, model_precision,
-        codec_device, codec_precision, enable_watermark,
-        lora_adapter, codec_repo=auto_codec_repo,
-    )
+    # ckpt設定からモデル版数を判定し、v5は上流v5ランタイム、v1〜v4はlegacyランタイムへ
+    # ディスパッチする（infer.pyと同じ規則。フォーク拡張: 版数ディスパッチ）。
+    _ckpt_path = _resolve_checkpoint_path_infer(str(checkpoint).strip())
+    _is_v5 = _peek_model_version_from_checkpoint(_ckpt_path) == "v5"
+    if _is_v5:
+        _v5_info = model_version.version_info("v5")
+        auto_codec_repo = _v5_info.codec_repo
+        runtime_key = V5RuntimeKey(
+            checkpoint=_ckpt_path,
+            model_device=str(model_device),
+            codec_repo=auto_codec_repo,
+            model_precision=str(model_precision),
+            codec_device=str(codec_device),
+            codec_precision=str(codec_precision),
+            split_rare_tokens=bool(v5_split_rare_tokens),
+        )
+        # v5のLoRAはSamplingRequest.lora_adapterでアダプタ単位に適用する
+        _v5_lora_path = None
+        _la = str(lora_adapter).strip() if lora_adapter else ""
+        if _la and _la != "（なし）":
+            _lp = Path(_la)
+            if _lp.is_dir() and (_lp / "adapter_config.json").exists():
+                _v5_lora_path = str(_lp)
+    else:
+        # ロード済みモデルの codec_repo を優先使用（v1/v2 自動対応）
+        info = _detect_model_version_from_runtime()
+        auto_codec_repo = (
+            info[1] if info is not None
+            else _codec_repo_for_latent_dim(32)  # フォールバック: v2
+        )
+        runtime_key = _build_runtime_key(
+            checkpoint, model_device, model_precision,
+            codec_device, codec_precision, enable_watermark,
+            lora_adapter, codec_repo=auto_codec_repo,
+        )
     if str(text).strip() == "":
         raise ValueError("テキストを入力してください。")
 
@@ -873,6 +977,12 @@ def _run_generation(
     speaker_kv_min_t = _parse_optional_float(speaker_kv_min_t_raw, "speaker_kv_min_t")
     speaker_kv_max_layers = _parse_optional_int(speaker_kv_max_layers_raw, "speaker_kv_max_layers")
     seed = _parse_optional_int(seed_raw, "seed")
+
+    if _is_v5 and cfg_scale is not None:
+        # v5のSamplingRequestには一括上書きフィールドがないため、
+        # テキスト・話者スケールを同値にして同じ挙動を再現する。
+        cfg_scale_text = float(cfg_scale)
+        cfg_scale_speaker = float(cfg_scale)
 
     # lora_disabled_modules: カンマ区切り文字列 → tuple[str, ...]
     _disabled_raw = str(lora_disabled_modules_raw).strip() if lora_disabled_modules_raw else ""
@@ -915,14 +1025,21 @@ def _run_generation(
     else:
         num_candidates = max(1, int(num_candidates))
 
-    runtime, reloaded = get_cached_runtime(runtime_key)
+    if _is_v5:
+        runtime, reloaded = get_v5_cached_runtime(runtime_key)
+    else:
+        runtime, reloaded = get_cached_runtime(runtime_key)
     stdout_log(f"[gradio] runtime: {'reloaded' if reloaded else 'reused'}")
-    use_voice_design = bool(getattr(runtime.model_cfg, "use_caption_condition", False))
+    # v5のcaptionはvoice/style分割の専用欄を使うため、legacyのcaption条件は使わない
+    use_voice_design = (not _is_v5) and bool(getattr(runtime.model_cfg, "use_caption_condition", False))
     caption_value = str(caption_text).strip() if use_voice_design and caption_text is not None else ""
 
     # モデルバージョン情報をログに記録
-    _ver_info = _detect_model_version_from_runtime()
-    _ver_str = f"{_ver_info[0]} (latent_dim={_ver_info[2]})" if _ver_info else "unknown"
+    if _is_v5:
+        _ver_str = f"{_v5_info.label} (latent_dim={_v5_info.latent_dim})"
+    else:
+        _ver_info = _detect_model_version_from_runtime()
+        _ver_str = f"{_ver_info[0]} (latent_dim={_ver_info[2]})" if _ver_info else "unknown"
     stdout_log(f"[gradio] model_version: {_ver_str}")
 
     OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -933,15 +1050,58 @@ def _run_generation(
         f"model_version: {_ver_str}",
         f"multiline_mode: {_multiline_mode}",
     ]
-    if runtime_key.lora_path:
+    if not _is_v5 and runtime_key.lora_path:
         all_detail_lines.append(f"lora: {Path(runtime_key.lora_path).name}")
+    elif _is_v5 and _v5_lora_path:
+        all_detail_lines.append(f"lora: {Path(_v5_lora_path).name}（v5: アダプタ内蔵のスケールが使用されます）")
+    if _is_v5 and not enable_watermark:
+        all_detail_lines.append("info: v5ランタイムはウォーターマークを自動適用します（利用可能な場合。チェックボックスの影響を受けません）")
     last_timing_text = ""
+    _save_wav = save_wav_v5 if _is_v5 else save_wav
 
     # ── 共通のsynthesize呼び出しヘルパー ───────────────────────────
     def _synthesize_line(line_text: str, line_seed) -> object:
         request_seconds = None if getattr(runtime.model_cfg, "use_duration_predictor", False) else FIXED_SECONDS
         # 0 は自動設定（MeanFlow=4 / RF=40）。ランタイムの自動選択に委ねる。
         request_steps = None if int(num_steps) <= 0 else int(num_steps)
+        if _is_v5:
+            # v5パス: voice/style分割caption・continuation・秒上限（上流のrequestフィールド）
+            _voice = str(v5_voice_caption).strip() if v5_voice_caption else ""
+            _style = str(v5_style_caption).strip() if v5_style_caption else ""
+            _orig_text = str(v5_original_text).strip() if v5_original_text else ""
+            _cont_wav = _coerce_gradio_file_path(v5_continuation_wav)
+            if bool(_cont_wav) != bool(_orig_text):
+                raise ValueError(
+                    "continuation 生成には continuation元テキスト と continuation元音声 の両方が必要です。"
+                )
+            return runtime.synthesize(
+                V5SamplingRequest(
+                    text=str(line_text),
+                    ref_wavs=ref_wavs or None, ref_latent=ref_latent_path,
+                    ref_embed=ref_embed_path,
+                    voice_caption=_voice or None, style_caption=_style or None,
+                    original_text=_orig_text or None, continuation_wav=_cont_wav or None,
+                    max_seconds=_parse_optional_float(v5_max_seconds_raw, "max_seconds"),
+                    seconds=request_seconds, duration_scale=1.0,
+                    max_ref_seconds=None, max_text_len=None,
+                    num_steps=request_steps, seed=line_seed, num_candidates=1,
+                    cfg_guidance_mode=str(cfg_guidance_mode),
+                    cfg_scale_text=float(cfg_scale_text),
+                    cfg_scale_speaker=float(cfg_scale_speaker),
+                    cfg_scale_voice=float(v5_cfg_scale_voice),
+                    cfg_scale_style=float(v5_cfg_scale_style),
+                    cfg_scale_tag=float(v5_cfg_scale_tag),
+                    cfg_min_t=float(cfg_min_t), cfg_max_t=float(cfg_max_t),
+                    truncation_factor=truncation_factor, rescale_k=rescale_k, rescale_sigma=rescale_sigma,
+                    context_kv_cache=bool(context_kv_cache),
+                    speaker_kv_scale=speaker_kv_scale, speaker_kv_min_t=speaker_kv_min_t,
+                    speaker_kv_max_layers=speaker_kv_max_layers,
+                    t_schedule_mode=str(t_schedule_mode), sway_coeff=float(sway_coeff),
+                    trim_tail=True,
+                    lora_adapter=_v5_lora_path,
+                ),
+                log_fn=stdout_log,
+            )
         return runtime.synthesize(
             SamplingRequest(
                 text=str(line_text), ref_wavs=ref_wavs or None, ref_latent=ref_latent_path, no_ref=bool(no_ref),
@@ -1017,7 +1177,7 @@ def _run_generation(
                 concatenated = _torch.cat(audio_segments, dim=0)
 
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-            out_path = save_wav(
+            out_path = _save_wav(
                 OUTPUTS_DIR / f"sample_{stamp}_concat.wav",
                 concatenated,
                 sample_rate,
@@ -1031,7 +1191,7 @@ def _run_generation(
             # ── 個別保存モード: 行ごとに別ファイルとして保存 ──────────
             stamp_base = datetime.now().strftime("%Y%m%d_%H%M%S")
             for li, result in enumerate(line_results):
-                out_path = save_wav(
+                out_path = _save_wav(
                     OUTPUTS_DIR / f"sample_{stamp_base}_line{li + 1}.wav",
                     result.audio.float(),
                     result.sample_rate,
@@ -1050,7 +1210,7 @@ def _run_generation(
             result = _synthesize_line(str(text), candidate_seed)
 
             stamp    = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-            out_path = save_wav(
+            out_path = _save_wav(
                 OUTPUTS_DIR / f"sample_{stamp}_c{i + 1}.wav",
                 result.audio.float(),
                 result.sample_rate,
@@ -2856,6 +3016,10 @@ def _environment_report_md() -> str:
     """python / torch / CUDA等のバージョンとライブラリチェック結果をMarkdownで生成。"""
     import platform
     lines: list[str] = ["### 基本バージョン"]
+    lines.append(
+        f"- **Irodori-TTS (fork)**: v{model_version.FORK_VERSION}（ベース: {model_version.FORK_BASE_UPSTREAM}） "
+        "— 台帳: `docs/version_management.md`"
+    )
     lines.append(f"- **Python**: {sys.version.split()[0]}  ({platform.platform()})")
     lines.append(
         f"- **torch**: {_pkg_version('torch') or '❌ 未導入'} | "
@@ -2899,7 +3063,7 @@ def _environment_report_md() -> str:
 
     lines.append("")
     try:
-        from irodori_tts import attention as _attn
+        from irodori_tts.legacy_v4 import attention as _attn
         if getattr(_attn, "_fa3_varlen_func", None) is not None:
             lines.append("- attention: FlashAttention-3モジュール検出済み → GPU対応環境では自動使用")
         else:
@@ -2948,6 +3112,254 @@ def _theme_mode_key() -> str:
 def _theme_js() -> str:
     return _THEME_JS.replace("__THEME_MODE__", _theme_mode_key())
 
+# ------------------------------------------------------------------------------ v5タグヘルパー
+# 上流 gradio_app.py のタグヘルパー移植（v5のインラインタグ用）。
+# 挿入先はフォーク既存のテキスト入力欄（elem_id="irodori-text-input"）。
+
+# v5で有効なスコープタグ（上流 gradio_app.py SCOPED_TAGS と同一）
+SCOPED_TAGS = ("whisper", "emphasis", "soft", "fast", "slow", "stress", "forceful")
+
+TEXT_ELEM_ID = "irodori-text-input"
+
+TAG_HELPER_CSS = """
+.tag-helper { gap: 4px !important; flex-wrap: wrap; }
+.tag-helper button { flex: 0 0 auto !important; min-width: 0 !important; }
+.tag-suggestions {
+  position: absolute; z-index: 1000; display: none; min-width: 220px; max-width: 480px;
+  background: var(--background-fill-primary); color: var(--body-text-color);
+  border: 1px solid var(--border-color-primary); border-radius: 6px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2); font-size: 14px; overflow: hidden;
+}
+.tag-suggestion {
+  padding: 4px 10px; cursor: pointer; white-space: nowrap;
+  display: flex; justify-content: space-between; gap: 16px; align-items: baseline;
+}
+.tag-tier { font-size: 11px; padding: 0 6px; border-radius: 8px; border: 1px solid; }
+.tag-tier-1 { color: #15803d; }
+.tag-tier-2 { color: #1d4ed8; }
+.tag-tier-3 { color: #6b7280; }
+.dark .tag-tier-1 { color: #4ade80; }
+.dark .tag-tier-2 { color: #60a5fa; }
+.dark .tag-tier-3 { color: #9ca3af; }
+.tag-suggestion.active, .tag-suggestion:hover { background: var(--color-accent-soft); }
+"""
+
+# Wraps the selection of the text box in a tag pair, or inserts an empty pair at the caret
+# (at the end if the box has no caret). The new text is returned to the text component.
+_INSERT_TAG_JS = """
+(value) => {
+  const [open, close] = %s;
+  const box = document.querySelector("#%s textarea");
+  const text = box ? box.value : (value ?? "");
+  const start = box ? box.selectionStart : text.length;
+  const end = box ? box.selectionEnd : text.length;
+  const selected = text.slice(start, end);
+  const caret = start + open.length + selected.length + (selected ? close.length : 0);
+  if (box) {
+    setTimeout(() => { box.focus(); box.setSelectionRange(caret, caret); }, 50);
+  }
+  return text.slice(0, start) + open + selected + close + text.slice(end);
+}
+"""
+
+
+def insert_tag_js(open_tag: str, close_tag: str) -> str:
+    return _INSERT_TAG_JS % (json.dumps([open_tag, close_tag]), TEXT_ELEM_ID)
+
+
+# The frequent free-form tag descriptions with their frequency tier (1 is the most common).
+TAG_LIST_PATH = BASE_DIR / "docs" / "tags.csv"
+TAG_TIER_LABELS = {1: "very common", 2: "common", 3: "less common"}
+
+# Offered right after "[" before anything is typed.
+TAG_STARTERS = (
+    "pause",
+    "soft inhalation",
+    "breathy sigh",
+    "sharp gasp",
+    "soft breathy giggle",
+    "calm",
+    "cheerful",
+    "gentle",
+    "serious",
+    "playful",
+    "flustered",
+    "breathy",
+)
+
+
+def load_tag_suggestions(path: Path = TAG_LIST_PATH) -> dict[int, list[str]]:
+    """The descriptions suggested inside ``[...]``, by frequency tier; none if the list is
+    not there (the page then suggests the scoped tags only).（上流 gradio_app.py と同一）"""
+    tiers: dict[int, list[str]] = {tier: [] for tier in TAG_TIER_LABELS}
+    if not path.is_file():
+        return tiers
+    with path.open(encoding="utf-8", newline="") as file:
+        for row in csv.DictReader(file):
+            tiers[int(row["tier"])].append(row["tag"])
+    return tiers
+
+
+# Suggestions while typing a tag in the text box. "[" (and a comma inside brackets) suggests
+# free-form descriptions, "<" the scoped tags. Up/Down select, Enter or Tab accept, Escape
+# closes. The listeners sit on the document because Gradio creates the text box later.
+_TAG_AUTOCOMPLETE_JS = r"""
+(() => {
+  // FREE: descriptions by frequency tier; TIER: the tier of each description.
+  const FREE = %(free)s, LABELS = %(labels)s, STARTERS = %(starters)s, SCOPED = %(scoped)s;
+  const TIER = new Map();
+  for (const [tier, tags] of Object.entries(FREE)) for (const t of tags) TIER.set(t, Number(tier));
+  const ALL = [...TIER.keys()];
+  const SELECTOR = "#%(elem_id)s textarea", LIMIT = 12;
+  let menu = null, shown = [], active = 0, context = null, box = null, accepting = false;
+
+  // What is being typed at the caret: {kind, start, query} or null.
+  function findContext(text, caret) {
+    const before = text.slice(0, caret);
+    const open = before.lastIndexOf("[");
+    if (open > before.lastIndexOf("]")) {
+      const inner = before.slice(open + 1);
+      if (!inner.includes("\n")) {
+        const piece = inner.slice(inner.lastIndexOf(",") + 1);
+        const query = piece.replace(/^\s+/, "");
+        return { kind: "free", start: caret - query.length, query: query.toLowerCase() };
+      }
+    }
+    const tag = before.match(/<(\/?)([a-z]*)$/);
+    if (tag) {
+      return { kind: tag[1] ? "close" : "open", start: caret - tag[0].length, query: tag[2] };
+    }
+    return null;
+  }
+
+  function candidates(ctx) {
+    if (ctx.kind !== "free") return SCOPED.filter((name) => name.startsWith(ctx.query));
+    if (!ctx.query) return STARTERS;
+    // More common descriptions first, then shorter ones.
+    const order = (a, b) =>
+      TIER.get(a) - TIER.get(b) || a.length - b.length || (a < b ? -1 : 1);
+    const starts = ALL.filter((t) => t.startsWith(ctx.query)).sort(order);
+    if (starts.length >= LIMIT) return starts.slice(0, LIMIT);
+    const inside = ALL.filter((t) => !t.startsWith(ctx.query) && t.includes(" " + ctx.query));
+    return starts.concat(inside.sort(order)).slice(0, LIMIT);
+  }
+
+  function label(ctx, item) {
+    if (ctx.kind === "free") return item;
+    return ctx.kind === "close" ? "</" + item + ">" : "<" + item + ">…</" + item + ">";
+  }
+
+  function hide() {
+    if (menu) menu.style.display = "none";
+    shown = []; context = null;
+  }
+
+  function render() {
+    if (!menu) {
+      menu = document.createElement("div");
+      menu.className = "tag-suggestions";
+      document.body.appendChild(menu);
+    }
+    menu.replaceChildren(...shown.map((item, index) => {
+      const row = document.createElement("div");
+      row.textContent = label(context, item);
+      row.className = "tag-suggestion" + (index === active ? " active" : "");
+      const tier = context.kind === "free" ? TIER.get(item) : undefined;
+      if (tier) {
+        const mark = document.createElement("span");
+        mark.className = "tag-tier tag-tier-" + tier;
+        mark.textContent = LABELS[tier];
+        row.appendChild(mark);
+      }
+      // mousedown, not click: the text box must keep the focus.
+      row.addEventListener("mousedown", (event) => { event.preventDefault(); accept(index); });
+      return row;
+    }));
+    const rect = box.getBoundingClientRect();
+    menu.style.left = rect.left + window.scrollX + "px";
+    menu.style.top = rect.bottom + window.scrollY + 2 + "px";
+    menu.style.display = "block";
+  }
+
+  function update(target) {
+    box = target;
+    const caret = box.selectionStart;
+    const ctx = caret === box.selectionEnd ? findContext(box.value, caret) : null;
+    const found = ctx ? candidates(ctx) : [];
+    // Nothing to offer once the typed word is the only match.
+    if (!found.length || (found.length === 1 && ctx.kind === "free" && found[0] === ctx.query)) {
+      hide();
+      return;
+    }
+    context = ctx; shown = found; active = 0;
+    render();
+  }
+
+  function accept(index) {
+    const item = shown[index], ctx = context, text = box.value, caret = box.selectionStart;
+    let inserted, position;
+    if (ctx.kind === "free") {
+      const closed = /^[^\[\n]*\]/.test(text.slice(caret));
+      inserted = item + (closed ? "" : "]");
+      position = ctx.start + item.length;
+    } else if (ctx.kind === "close") {
+      inserted = "</" + item + ">";
+      position = ctx.start + inserted.length;
+    } else {
+      inserted = "<" + item + "></" + item + ">";
+      position = ctx.start + item.length + 2;
+    }
+    box.value = text.slice(0, ctx.start) + inserted + text.slice(caret);
+    box.setSelectionRange(position, position);
+    hide();
+    // Gradio reads the value of the box on its input event; the menu stays closed for it.
+    accepting = true;
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+    accepting = false;
+  }
+
+  document.addEventListener("input", (event) => {
+    if (accepting) return;
+    if (event.target.matches && event.target.matches(SELECTOR)) update(event.target);
+  });
+  document.addEventListener("keydown", (event) => {
+    if (!shown.length || event.isComposing || event.target !== box) return;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      const step = event.key === "ArrowDown" ? 1 : shown.length - 1;
+      active = (active + step) %% shown.length;
+      render();
+    } else if (event.key === "Enter" || event.key === "Tab") {
+      accept(active);
+    } else if (event.key === "Escape") {
+      hide();
+    } else {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+  }, true);
+  document.addEventListener("focusout", (event) => { if (event.target === box) hide(); });
+  document.addEventListener("click", (event) => {
+    if (event.target.matches && event.target.matches(SELECTOR)) update(event.target);
+  });
+})();
+"""
+
+
+def _tag_autocomplete_js() -> str:
+    """launch の js= に連結するタグ補完JS（上流 tag_autocomplete_head のフォーク版。
+    ここではscriptタグなしのグローバルJSとして渡す）。"""
+    script = _TAG_AUTOCOMPLETE_JS % {
+        "free": json.dumps(load_tag_suggestions(), ensure_ascii=False),
+        "labels": json.dumps(TAG_TIER_LABELS),
+        "starters": json.dumps(list(TAG_STARTERS)),
+        "scoped": json.dumps(list(SCOPED_TAGS)),
+        "elem_id": TEXT_ELEM_ID,
+    }
+    # "</" would end the script element early if a tag ever contained it.
+    return script.replace("</script", "<\\/script")
+
+
 def build_ui() -> gr.Blocks:
     _ensure_default_model()
 
@@ -2972,6 +3384,12 @@ def build_ui() -> gr.Blocks:
 
     with gr.Blocks(title="Irodori-TTS GUI") as demo:
         gr.Markdown("# 🎙️ Irodori-TTS GUI")
+        # フォーク版の版数表記（台帳: docs/version_management.md。モデル世代の自動判別と併記）
+        gr.Markdown(
+            f"**Irodori-TTS フォーク版 v{model_version.FORK_VERSION}** ｜ "
+            f"ベース: 上流 {model_version.FORK_BASE_UPSTREAM} ｜ "
+            "チェックポイントの世代（v1〜v5）は自動判別して対応ランタイムで実行します"
+        )
 
         with gr.Tabs():
 
@@ -3402,6 +3820,84 @@ def build_ui() -> gr.Blocks:
                             value="",
                         )
 
+                # ── v5専用項目（v5チェックポイント選択時のみ表示。フォーク拡張）──
+                # 上流v5の voice/style 分割caption・continuation・60秒上限と、
+                # インラインタグ補助。ckpt設定の版数で表示を切り替える。
+                with gr.Accordion(
+                    "🗣️ v5キャプション / continuation / インラインタグ",
+                    open=True, visible=False,
+                ) as v5_accordion:
+                    gr.Markdown(
+                        "**v5-Small** チェックポイント読み込み時に表示されます。テキスト欄では "
+                        "`<whisper>…</whisper>` 形式のスコップタグと `[…]` 形式の説明タグが "
+                        "入力補完・ボタンで挿入できます。continuation は続け元テキストと続け元音声の "
+                        "両方を指定してください（voice_caption は参照音声・スピーカー埋め込みと排他）。"
+                    )
+                    v5_voice_caption = gr.Textbox(
+                        label="話者キャプション (voice_caption)",
+                        lines=2, value="",
+                        placeholder="e.g. young female voice, bright and gentle",
+                        info="参照音声・スピーカー指定と同時に使うことはできません。",
+                    )
+                    v5_style_caption = gr.Textbox(
+                        label="スタイルキャプション (style_caption、任意)",
+                        lines=2, value="",
+                        placeholder="e.g. cheerful, speaking quickly, strong emphasis",
+                    )
+                    with gr.Row():
+                        v5_original_text = gr.Textbox(
+                            label="continuation元テキスト（続け元音声で読まれた文章）",
+                            lines=2, value="", scale=3,
+                            info="ここに入力した文章の続きとして「テキスト」を読み上げます。",
+                        )
+                        v5_continuation_wav = gr.Audio(
+                            label="continuation元音声",
+                            type="filepath",
+                            scale=2,
+                        )
+                    with gr.Row():
+                        v5_max_seconds_raw = gr.Textbox(
+                            label="最大生成長（秒、空=モデル上限）",
+                            value="", scale=2,
+                            info="v5-Smallの上限は60秒です。",
+                        )
+                        v5_split_rare_tokens = gr.Checkbox(
+                            label="稀な長トークンの分割読み上げ (split_rare_tokens)",
+                            value=False, scale=1,
+                            info="v4.1で調整された規則で、v5では未評価です。",
+                        )
+                    with gr.Row():
+                        v5_cfg_scale_voice = gr.Slider(
+                            label="voice caption CFG強度",
+                            minimum=0.0, maximum=10.0, value=3.0, step=0.1,
+                        )
+                        v5_cfg_scale_style = gr.Slider(
+                            label="style caption CFG強度",
+                            minimum=0.0, maximum=10.0, value=5.0, step=0.1,
+                        )
+                        v5_cfg_scale_tag = gr.Slider(
+                            label="インラインタグ CFG強度",
+                            minimum=0.0, maximum=10.0, value=5.0, step=0.1,
+                        )
+                    # インラインタグ挿入ボタン（選択範囲をタグで囲む。JSは上流移植）
+                    gr.Markdown("##### インラインタグ挿入")
+                    with gr.Row(elem_classes=["tag-helper"]):
+                        _v5_tag_buttons: list[tuple[str, gr.Button]] = [
+                            (name, gr.Button(f"<{name}>", size="sm")) for name in SCOPED_TAGS
+                        ]
+                        _v5_tag_bracket_btn = gr.Button("[", size="sm")
+
+                def _wire_tag_button(btn: gr.Button, open_tag: str, close_tag: str) -> None:
+                    btn.click(
+                        None,
+                        inputs=[infer_text], outputs=[infer_text],
+                        js=insert_tag_js(open_tag, close_tag),
+                    )
+
+                for _tag_name, _tag_btn in _v5_tag_buttons:
+                    _wire_tag_button(_tag_btn, f"<{_tag_name}>", f"</{_tag_name}>")
+                _wire_tag_button(_v5_tag_bracket_btn, "[", "]")
+
                 generate_btn = gr.Button("🎵 生成", variant="primary", size="lg")
 
                 # ── 候補リスト（最大8候補）──────────────────────────
@@ -3563,11 +4059,12 @@ def build_ui() -> gr.Blocks:
                 model_device.change(_on_model_device_change, inputs=[model_device], outputs=[model_precision])
                 codec_device.change(_on_codec_device_change, inputs=[codec_device], outputs=[codec_precision])
 
-                def _load_model_ui(checkpoint, model_device, model_precision, codec_device, codec_precision, enable_watermark, lora_adapter, cur_lora_adapter):
-                    """モデルロード後にステータス・codec_repo・LoRA互換チェックを更新。"""
-                    status_text, auto_codec, caption_enabled, pure_voice_design = _load_model(
+                def _load_model_ui(checkpoint, model_device, model_precision, codec_device, codec_precision, enable_watermark, lora_adapter, cur_lora_adapter, split_rare_tokens):
+                    """モデルロード後にステータス・codec_repo・LoRA互換チェック・v5専用欄の表示を更新。"""
+                    status_text, auto_codec, caption_enabled, pure_voice_design, is_v5 = _load_model(
                         checkpoint, model_device, model_precision,
                         codec_device, codec_precision, enable_watermark, lora_adapter,
+                        split_rare_tokens,
                     )
                     # LoRAアダプタが選択中なら再チェック
                     compat_msg = _validate_lora_compat_ui(cur_lora_adapter) if (
@@ -3579,14 +4076,33 @@ def build_ui() -> gr.Blocks:
                         gr.Textbox(value=compat_msg),
                         gr.update(visible=caption_enabled, open=caption_enabled),
                         gr.update(visible=not pure_voice_design, open=False),
+                        gr.update(visible=is_v5, open=is_v5),
                     )
 
                 load_model_btn.click(
                     _load_model_ui,
                     inputs=[infer_checkpoint, model_device, model_precision,
                             codec_device, codec_precision, enable_watermark,
-                            infer_lora_adapter, infer_lora_adapter],
-                    outputs=[model_status, infer_codec_repo, infer_lora_compat_status, caption_vd_accordion, infer_ref_accordion],
+                            infer_lora_adapter, infer_lora_adapter,
+                            v5_split_rare_tokens],
+                    outputs=[model_status, infer_codec_repo, infer_lora_compat_status, caption_vd_accordion, infer_ref_accordion, v5_accordion],
+                )
+
+                def _on_infer_checkpoint_version_change(checkpoint):
+                    """モデルをロードせず、ckpt設定から版数を判定してv5専用欄の表示を切り替える。"""
+                    if not checkpoint or not str(checkpoint).strip():
+                        return gr.update(visible=False, open=False)
+                    is_v5 = (
+                        _peek_model_version_from_checkpoint(
+                            _resolve_checkpoint_path_infer(str(checkpoint).strip())
+                        ) == "v5"
+                    )
+                    return gr.update(visible=is_v5, open=is_v5)
+
+                infer_checkpoint.change(
+                    _on_infer_checkpoint_version_change,
+                    inputs=[infer_checkpoint],
+                    outputs=[v5_accordion],
                 )
                 unload_model_btn.click(_clear_runtime_cache_ui, outputs=[model_status, caption_vd_accordion, infer_ref_accordion])
                 _ui_outputs = _cand_labels + _cand_audios + [out_log, out_timing]
@@ -3602,6 +4118,10 @@ def build_ui() -> gr.Blocks:
                         num_candidates,
                         multiline_mode,
                         silence_sec,
+                        v5_voice_caption, v5_style_caption,
+                        v5_original_text, v5_continuation_wav,
+                        v5_max_seconds_raw, v5_split_rare_tokens,
+                        v5_cfg_scale_voice, v5_cfg_scale_style, v5_cfg_scale_tag,
                     ],
                     outputs=_ui_outputs,
                 )
@@ -5897,6 +6417,10 @@ def main() -> None:
     # 前回ユーザーが入力した値を復元した状態で起動する。
     _load_gui_settings()
 
+    # システム表記（フォーク版の版数。ブラウザUIのヘッダーにも表示される）
+    for _line in model_version.fork_version_lines():
+        print(f"[GUI] {_line}")
+
     demo = build_ui()
     restored = _restore_component_values(demo)
     _attach_value_persistence(demo)
@@ -5910,8 +6434,8 @@ def main() -> None:
         debug=bool(args.debug),
         inbrowser=bool(args.open_browser),
         theme=gr.themes.Soft(),
-        css=EMOJI_PALETTE_CSS,
-        js=_theme_js(),
+        css=EMOJI_PALETTE_CSS + "\n" + TAG_HELPER_CSS,
+        js=_theme_js() + "\n" + _tag_autocomplete_js(),
     )
 
 

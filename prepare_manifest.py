@@ -21,7 +21,7 @@ import torch.multiprocessing as mp
 from datasets import Audio, load_dataset
 from tqdm import tqdm
 
-from irodori_tts.codec import DACVAECodec
+from irodori_tts.legacy_v4.codec import DACVAECodec
 
 
 def _patch_folder_builder_metadata_types() -> None:
@@ -802,6 +802,11 @@ def _spawn_worker(rank: int, world_size: int, args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    # システム表記（フォーク版の版数。台帳: docs/version_management.md）
+    from irodori_tts import model_version as _mv
+    for _line in _mv.fork_version_lines():
+        print(_line)
+
     parser = argparse.ArgumentParser(
         description=(
             "Precompute DACVAE latents directly from a Hugging Face dataset "

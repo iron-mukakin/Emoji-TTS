@@ -8,12 +8,14 @@
 呼び出し側でプルダウン等の手動選択を用意する（MANIFEST_MODE_* 対応表を参照）。
 
 分類方針（config_json の内容から判定）:
+  - prefix_dim キーがある                       -> v5（v1〜v4 の config にはこのキーは無い）
   - latent_dim=128                        -> v1
   - text_encoder_type="pretrained"        -> v4（v4-Small / v4.1-Small は同一アーキテクチャ）
   - duration + caption 条件               -> v3-VoiceDesign
   - duration 条件のみ                     -> v3
   - dim32 のみ                            -> v2
 メタデータが無いチェックポイントの場合は state_dict のキー構成で推定する。
+（v5 は prefix_encoder. / pretrained_caption_backbone. / wk_voice 等のキーで判別する。）
 """
 
 from __future__ import annotations
@@ -22,9 +24,25 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+# ──────────────────────────── フォーク版バージョン管理 ────────────────────────────
+# このフォーク独自の版数。管理規則と台帳は docs/version_management.md に記録する。
+# 台帳に新しい行を足すとき、この値も必ず同じ最終行へ同期して更新すること。
+FORK_VERSION = "2.20"
+# 追随している上流 Irodori-TTS の基準（v5 Small リリース）。
+FORK_BASE_UPSTREAM = "Irodori-TTS v5 Small (upstream 2cb61fb)"
+
+
+def fork_version_lines() -> list[str]:
+    """CLI 起動時・GUI ヘッダー共通のバージョン表示行（システム表記）。"""
+    return [
+        f"Irodori-TTS フォーク版 v{FORK_VERSION}（ベース: {FORK_BASE_UPSTREAM}）",
+        "モデル世代はチェックポイントから自動判別します。版本台帳: docs/version_management.md",
+    ]
+
+
 # UI のプルダウンで使う選択値。"auto" はチェックポイントからの自動判別を意味する。
 VERSION_AUTO = "auto"
-VERSION_KEYS = ("v1", "v2", "v3", "v3_voicedesign", "v4")
+VERSION_KEYS = ("v1", "v2", "v3", "v3_voicedesign", "v4", "v5")
 VERSION_CHOICES = (VERSION_AUTO,) + VERSION_KEYS
 
 CODEC_REPO_V1 = "facebook/dacvae-watermarked"
@@ -37,6 +55,7 @@ MANIFEST_MODE_FOR_VERSION = {
     "v3": "model_v3",
     "v3_voicedesign": "voice_design",
     "v4": "model_v4",
+    "v5": "model_v5",
 }
 VERSION_FOR_MANIFEST_MODE = {mode: key for key, mode in MANIFEST_MODE_FOR_VERSION.items()}
 
@@ -130,6 +149,27 @@ _VERSION_TABLE: dict[str, ModelVersionInfo] = {
         ),
         lora_modules_to_save="duration_predictor",
     ),
+    "v5": ModelVersionInfo(
+        key="v5",
+        label="v5-Small",
+        latent_dim=32,
+        codec_repo=CODEC_REPO_DIM32,
+        has_duration=True,
+        has_caption=True,
+        has_pretrained_text=True,
+        # v5 の SamplingRequest は ref_embed（.speaker.safetensors）を受理する。
+        supports_speaker_inversion=True,
+        manifest_mode="model_v5",
+        # 上流の LoRA プリセット（irodori_tts/lora.py）が正。この正規表現は
+        # 上流の diffusion targets と同等で、フォーク版 lora_train の既定値用
+        # （LoRA 学習の v5 本対応は Phase 3 で再検討）。
+        lora_target_modules=(
+            r"^blocks\.\d+\.attention\."
+            r"(wq|wk|wv|wo|wk_text|wv_text|wk_speaker|wv_speaker|"
+            r"wk_voice|wv_voice|wk_style|wv_style|wk_latent|wv_latent|gate)$"
+        ),
+        lora_modules_to_save="none",
+    ),
 }
 
 
@@ -205,6 +245,10 @@ def describe_model_version(info: ModelVersionInfo | None) -> str:
 
 
 def _classify_from_config(config: Mapping[str, Any]) -> ModelVersionInfo | None:
+    if "prefix_dim" in config:
+        # v5 世代の config にだけ存在するキー（v1〜v4 には無い）。
+        return _VERSION_TABLE["v5"]
+
     latent_dim = config.get("latent_dim")
     if isinstance(latent_dim, int) and latent_dim != 32:
         # v1 のみ dim128（dim32 以外の将来世代はここでは扱わない）
@@ -226,17 +270,27 @@ def _classify_from_config(config: Mapping[str, Any]) -> ModelVersionInfo | None:
 
 
 def _classify_from_state_keys(keys: Iterable[str]) -> ModelVersionInfo | None:
+    is_v5 = False
     has_pretrained = False
     has_duration = False
     has_caption = False
     for key in keys:
         name = str(key)
-        if name.startswith("pretrained_text_backbone."):
+        if (
+            name.startswith("prefix_encoder.")
+            or name.startswith("pretrained_caption_backbone.")
+            or ".wk_voice." in name
+        ):
+            # v5 のモデルにだけ存在するキー（v5 も pretrained_text_backbone. を持つ）。
+            is_v5 = True
+        elif name.startswith("pretrained_text_backbone."):
             has_pretrained = True
         elif name.startswith("duration_predictor."):
             has_duration = True
         elif name.startswith("caption_encoder."):
             has_caption = True
+    if is_v5:
+        return _VERSION_TABLE["v5"]
     if has_pretrained:
         return _VERSION_TABLE["v4"]
     if has_duration and has_caption:

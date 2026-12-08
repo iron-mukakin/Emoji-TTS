@@ -21,27 +21,27 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from irodori_tts.config import (
+from irodori_tts.legacy_v4.config import (
     ModelConfig,
     TrainConfig,
     dump_configs,
     load_experiment_yaml,
     merge_dataclass_overrides,
 )
-from irodori_tts.dataset import LatentTextDataset, TTSCollator
-from irodori_tts.duration import set_duration_has_speaker_feature
-from irodori_tts.model import TextToLatentRFDiT
+from irodori_tts.legacy_v4.dataset import LatentTextDataset, TTSCollator
+from irodori_tts.legacy_v4.duration import set_duration_has_speaker_feature
+from irodori_tts.legacy_v4.model import TextToLatentRFDiT
 from irodori_tts import model_version
 from irodori_tts.model_version import describe_model_version
-from irodori_tts.optim import build_optimizer_extended, build_scheduler, current_lr
-from irodori_tts.progress import TrainProgress
-from irodori_tts.rf import (
+from irodori_tts.legacy_v4.optim import build_optimizer_extended, build_scheduler, current_lr
+from irodori_tts.legacy_v4.progress import TrainProgress
+from irodori_tts.legacy_v4.rf import (
     rf_interpolate,
     rf_velocity_target,
     sample_logit_normal_t,
     sample_stratified_logit_normal_t,
 )
-from irodori_tts.tokenizer import PretrainedTextTokenizer
+from irodori_tts.legacy_v4.tokenizer import PretrainedTextTokenizer
 
 # train.py から共通関数を流用
 from train import (
@@ -329,6 +329,10 @@ def _load_base_model(
 # ---------------------------------------------------------------------------
 
 def main() -> None:
+    # システム表記（フォーク版の版数。台帳: docs/version_management.md）
+    for _line in model_version.fork_version_lines():
+        print(_line)
+
     parser = argparse.ArgumentParser(description="LoRA fine-tuning for Irodori-TTS.")
 
     # ── LoRA固有引数 ──────────────────────────────────────────────
@@ -600,7 +604,7 @@ def main() -> None:
 
     caption_tokenizer = None
     if use_caption:
-        from irodori_tts.tokenizer import PretrainedTextTokenizer as _PT
+        from irodori_tts.legacy_v4.tokenizer import PretrainedTextTokenizer as _PT
         caption_tokenizer = _PT.from_pretrained(
             repo_id=model_cfg.caption_tokenizer_repo_resolved,
             add_bos=model_cfg.caption_add_bos_resolved,

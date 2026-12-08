@@ -20,16 +20,16 @@ import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, DistributedSampler
 
-from irodori_tts.config import (
+from irodori_tts.legacy_v4.config import (
     ModelConfig,
     TrainConfig,
     dump_configs,
     load_experiment_yaml,
     merge_dataclass_overrides,
 )
-from irodori_tts.dataset import LatentTextDataset, TTSCollator
-from irodori_tts.duration import set_duration_has_speaker_feature
-from irodori_tts.meanflow import (
+from irodori_tts.legacy_v4.dataset import LatentTextDataset, TTSCollator
+from irodori_tts.legacy_v4.duration import set_duration_has_speaker_feature
+from irodori_tts.legacy_v4.meanflow import (
     EncodedConditions,
     adaptive_meanflow_loss,
     apply_condition_profile,
@@ -38,16 +38,16 @@ from irodori_tts.meanflow import (
     index_conditions,
     sample_meanflow_interval,
 )
-from irodori_tts.model import TextToLatentRFDiT
-from irodori_tts.optim import build_optimizer, build_optimizer_extended, build_scheduler, current_lr
-from irodori_tts.progress import TrainProgress
-from irodori_tts.rf import (
+from irodori_tts.legacy_v4.model import TextToLatentRFDiT
+from irodori_tts.legacy_v4.optim import build_optimizer, build_optimizer_extended, build_scheduler, current_lr
+from irodori_tts.legacy_v4.progress import TrainProgress
+from irodori_tts.legacy_v4.rf import (
     rf_interpolate,
     rf_velocity_target,
     sample_logit_normal_t,
     sample_stratified_logit_normal_t,
 )
-from irodori_tts.tokenizer import PretrainedTextTokenizer
+from irodori_tts.legacy_v4.tokenizer import PretrainedTextTokenizer
 
 WANDB_MODES = {"online", "offline", "disabled"}
 TRAIN_MODES = {"rf", "duration_only", "meanflow_distill"}
@@ -578,7 +578,7 @@ def save_checkpoint(
     path.parent.mkdir(parents=True, exist_ok=True)
 
     if train_cfg.speaker_inversion_enabled:
-        from irodori_tts.speaker_inversion import save_speaker_inversion_checkpoint
+        from irodori_tts.legacy_v4.speaker_inversion import save_speaker_inversion_checkpoint
         if ema_model is not None:
             ema_model.apply_shadow(model)
         save_speaker_inversion_checkpoint(
@@ -898,7 +898,7 @@ def _load_model_state_from_checkpoint(
         text_encoder_config = None
         with safe_open(str(path), framework="pt", device="cpu") as handle:
             metadata = dict(handle.metadata() or {})
-        from irodori_tts.quantization import parse_quantization_metadata
+        from irodori_tts.legacy_v4.quantization import parse_quantization_metadata
         if parse_quantization_metadata(metadata) is not None:
             raise ValueError(
                 "Quantized checkpoints are inference-only and cannot be used with "
@@ -1392,6 +1392,11 @@ def run_validation(
 
 
 def main() -> None:
+    # システム表記（フォーク版の版数。台帳: docs/version_management.md）
+    from irodori_tts import model_version as _mv
+    for _line in _mv.fork_version_lines():
+        print(_line)
+
     parser = argparse.ArgumentParser(description="Train Irodori-TTS.")
     parser.add_argument("--config", default=None, help="YAML config path (model/train overrides)")
     parser.add_argument(
@@ -2050,7 +2055,7 @@ def main() -> None:
             text_hidden_size = validate_text_backbone_dim(model_cfg, local_files_only=False)
             caption_tokenizer = None
             if model_cfg.use_caption_condition:
-                from irodori_tts.tokenizer import PretrainedTextTokenizer as _PT
+                from irodori_tts.legacy_v4.tokenizer import PretrainedTextTokenizer as _PT
                 caption_tokenizer = _PT.from_pretrained(
                     repo_id=model_cfg.caption_tokenizer_repo_resolved,
                     add_bos=model_cfg.caption_add_bos_resolved,
@@ -2062,7 +2067,7 @@ def main() -> None:
             text_hidden_size = validate_text_backbone_dim(model_cfg, local_files_only=True)
             caption_tokenizer = None
             if model_cfg.use_caption_condition:
-                from irodori_tts.tokenizer import PretrainedTextTokenizer as _PT
+                from irodori_tts.legacy_v4.tokenizer import PretrainedTextTokenizer as _PT
                 caption_tokenizer = _PT.from_pretrained(
                     repo_id=model_cfg.caption_tokenizer_repo_resolved,
                     add_bos=model_cfg.caption_add_bos_resolved,
@@ -2074,7 +2079,7 @@ def main() -> None:
         text_hidden_size = validate_text_backbone_dim(model_cfg, local_files_only=False)
         caption_tokenizer = None
         if model_cfg.use_caption_condition:
-            from irodori_tts.tokenizer import PretrainedTextTokenizer as _PT
+            from irodori_tts.legacy_v4.tokenizer import PretrainedTextTokenizer as _PT
             caption_tokenizer = _PT.from_pretrained(
                 repo_id=model_cfg.caption_tokenizer_repo_resolved,
                 add_bos=model_cfg.caption_add_bos_resolved,
@@ -2340,7 +2345,7 @@ def main() -> None:
 
     # ── Speaker Inversion 学習: embedding トークン追加 + 他パラメータ凍結 ──
     if train_cfg.speaker_inversion_enabled:
-        from irodori_tts.speaker_inversion import (
+        from irodori_tts.legacy_v4.speaker_inversion import (
             SPEAKER_EMBEDDING_KEY,
             load_speaker_inversion_payload,
         )

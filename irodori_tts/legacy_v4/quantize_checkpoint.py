@@ -8,7 +8,7 @@ quantize_checkpoint.py - Irodori-TTS モデル量子化ユーティリティ
 読み込めます（読込側の実装は irodori_tts/quantization.py 側を参照）。
 
 【使い方（CLI）】
-    uv run python -m irodori_tts.quantize_checkpoint <input.safetensors> \
+    uv run python -m irodori_tts.legacy_v4.quantize_checkpoint <input.safetensors> \
         [--output <out.safetensors>] [--quantization int8-weight-only] \
         [--profile core] [--int4-group-size 128] [--device auto] [--force]
 
