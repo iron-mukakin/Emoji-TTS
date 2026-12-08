@@ -27,7 +27,7 @@ from typing import Any
 # ──────────────────────────── フォーク版バージョン管理 ────────────────────────────
 # このフォーク独自の版数。管理規則と台帳は docs/version_management.md に記録する。
 # 台帳に新しい行を足すとき、この値も必ず同じ最終行へ同期して更新すること。
-FORK_VERSION = "2.25"
+FORK_VERSION = "2.30"
 # 追随している上流 Irodori-TTS の基準（v5 Small リリース）。
 FORK_BASE_UPSTREAM = "Irodori-TTS v5 Small (upstream 2cb61fb)"
 
@@ -160,15 +160,12 @@ _VERSION_TABLE: dict[str, ModelVersionInfo] = {
         # v5 の SamplingRequest は ref_embed（.speaker.safetensors）を受理する。
         supports_speaker_inversion=True,
         manifest_mode="model_v5",
-        # 上流の LoRA プリセット（irodori_tts/lora.py）が正。この正規表現は
-        # 上流の diffusion targets と同等で、フォーク版 lora_train の既定値用
-        # （LoRA 学習の v5 本対応は Phase 3 で再検討）。
-        lora_target_modules=(
-            r"^blocks\.\d+\.attention\."
-            r"(wq|wk|wv|wo|wk_text|wv_text|wk_speaker|wv_speaker|"
-            r"wk_voice|wv_voice|wk_style|wv_style|wk_latent|wv_latent|gate)$"
-        ),
-        lora_modules_to_save="none",
+        # 上流の LoRA プリセット名（irodori_tts/lora.py）をそのまま使う。
+        # lora_train の 'auto' はこの値を v5 の resolve_lora_target_modules /
+        # resolve_lora_modules_to_save へそのまま渡す（'auto' は base の DP 有無で
+        # duration_predictor に解決される）。
+        lora_target_modules="diffusion_attn",
+        lora_modules_to_save="auto",
     ),
 }
 

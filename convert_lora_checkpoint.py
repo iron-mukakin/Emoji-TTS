@@ -86,7 +86,15 @@ def convert_lora_checkpoint(
 
     # EMA shadow重みをロード
     print(f"EMA shadow重みをロード中: {ema_shadow_pt}")
-    ema_shadow: dict[str, torch.Tensor] = _load_checkpoint(ema_shadow_pt)
+    ema_payload = _load_checkpoint(ema_shadow_pt)
+    # lora_train.py の新形式は {"shadow": {...}, "step_count": N} で保存する。
+    # 旧形式（shadow テンソル辞書そのもの）との後方互換のため両方受け取る。
+    # （v5 PEFTキーは adapter_model.safetensors 側が ".default." を含まないため、
+    # キー名の差は後の正規化マッチで吸収される。）
+    if isinstance(ema_payload.get("shadow"), dict):
+        ema_shadow: dict[str, torch.Tensor] = ema_payload["shadow"]
+    else:
+        ema_shadow = ema_payload
 
     # adapter_model.safetensors からキー構造を取得してEMA重みと対照
     from safetensors.torch import load_file as load_safetensors

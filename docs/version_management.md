@@ -69,12 +69,12 @@ v5 は上流由来の `irodori_tts/` コア、v1〜v4 は `irodori_tts/legacy_v4
 | 2.15 | `c1ff07a` | 2026-10-16 | torch 2.10.0 / torchao 0.16.0 非互換修正 | 修正 | +0.01 |
 | **2.20** | 作業ツリー（v5対応 1/6） | 2026-12-09 | v5対応(1/6): v4.1コアの legacy_v4 分離・上流 v5 コア導入・推論ディスパッチ（infer.py・Gradio）・上流テスト移植・v5タグヘルパー・install.bat 更新・版数管理導入 | 追随 | +0.05 |
 | **2.25** | 作業ツリー（v5対応 2/6） | 2026-12-09 | v5対応(2/6): train.py 入口に世代ディスパッチ（v5→上流学習パイプライン、v1〜v4・未判定→レガシー実装のまま）、上流 train.py 本文を irodori_tts/training/entry.py として採用、上流 v5 学習 config 5本 adoption、ディスパッチテスト追加、上流 end-to-end 学習テストの派生移植（変換・推論ステップは 4/6 まで除外、CPU DDP は Windows 環境で skip） | 追随 | +0.05 |
+| **2.30** | 作業ツリー（v5対応 3/6） | 2026-12-09 | v5対応(3/6): lora_train.py に v5 base ディスパッチ（メタデータ軽量判別→v5は上流 irodori_tts.lora.apply_lora 経路、v1〜v4は従来経路のまま）、model_version v5既定を上流プリセット名 diffusion_attn/auto に、v5駆動 _run_v5_lora_training（上流 config_checks/data/model_setup/optim 利用、保存契約・EMA・early stopping・メトリクスログはフォーク共通）、--resume-lora は _full の trainer_state.pt から継続、convert_lora_checkpoint の ema_shadow 新形式読込、テスト tests/test_lora_v5.py 追加 | 追随 | +0.05 |
 
 ## 予定（次の増分）
 
 | 段階 | 内容（予定） | 増分 | 到達版 |
 |---|---|---|---|
-| v5対応 3/6 | LoRA 学習の v5 対応 | +0.05 | 2.30 |
 | v5対応 4/6 | マージ・変換系の v5 対応 | +0.05 | 2.35 |
 | v5対応 5/6 | 量子化タブ・スピーカー系の v5 対応 | +0.05 | 2.40 |
 | v5対応 6/6 | README・仕上げ | +0.05 | 2.45 |
