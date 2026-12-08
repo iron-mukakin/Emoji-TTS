@@ -1391,12 +1391,8 @@ def run_validation(
     return metrics
 
 
-def main() -> None:
-    # システム表記（フォーク版の版数。台帳: docs/version_management.md）
-    from irodori_tts import model_version as _mv
-    for _line in _mv.fork_version_lines():
-        print(_line)
-
+def _main_legacy() -> None:
+    """v1〜v4 世代の学習実装（v5 対応前から変更なし。世代ディスパッチは main() 参照）。"""
     parser = argparse.ArgumentParser(description="Train Irodori-TTS.")
     parser.add_argument("--config", default=None, help="YAML config path (model/train overrides)")
     parser.add_argument(
@@ -3021,6 +3017,59 @@ def main() -> None:
 
         if distributed and dist.is_initialized():
             dist.destroy_process_group()
+
+
+# ---------------------------------------------------------------------------
+# フォーク拡張: モデル世代ディスパッチ（infer.py の入口と同じ方針）
+# ---------------------------------------------------------------------------
+def _classify_train_generation(argv: list[str]):
+    """--config に与えられた YAML の model セクションから学習対象世代を事前判定する。
+
+    判定そのものは model_version.classify_model_version に委ねる（v5 のみ
+    prefix_dim を持つ）。ここでは config を検証せず、判定できない場合は None を
+    返して解釈とエラー表示を各世代側の入口に委ねるため、読み取り失敗も
+    None として扱う（不正な config のエラーはそのままの経路で従来どおり出る）。
+    """
+    from irodori_tts import model_version
+
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", default=None)
+    known, _unknown = pre.parse_known_args(argv)
+    if known.config is None:
+        return None
+    try:
+        import yaml
+
+        raw = yaml.safe_load(Path(str(known.config)).expanduser().read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    model_section = raw.get("model") if isinstance(raw, dict) else None
+    if not isinstance(model_section, dict):
+        return None
+    return model_version.classify_model_version(model_section)
+
+
+def main() -> None:
+    # システム表記（フォーク版の版数。台帳: docs/version_management.md）
+    from irodori_tts import model_version as _mv
+    for _line in _mv.fork_version_lines():
+        print(_line)
+
+    # ── フォーク拡張: 世代ディスパッチ ──────────────────────────────────────
+    # v5 と判定できた場合は上流の v5 学習パイプラインへ丸ごと委譲する。
+    # v1〜v4 と未判定は本ファイルのレガシー実装で扱う（v4 世代の挙動は変更しない）。
+    info = _classify_train_generation(sys.argv[1:])
+    if info is not None and info.key == "v5":
+        print(f"[train] モデル世代: {info.label} → v5学習パイプライン（irodori_tts.training）")
+        from irodori_tts.training.entry import main as _main_v5
+
+        _main_v5()
+        return
+    if info is not None:
+        print(f"[train] モデル世代: {info.label} → レガシー学習パイプライン（本ファイル）")
+    else:
+        print("[train] モデル世代: 未判定 → レガシー学習パイプライン（本ファイル）")
+    _main_legacy()
 
 
 if __name__ == "__main__":
