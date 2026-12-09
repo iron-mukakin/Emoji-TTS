@@ -1409,31 +1409,21 @@ def _build_manifest_command(
         "--codec-repo",      auto_codec_repo,
     ]
     if mode == "model_v5":
-        # v5: v5コアcodec + voice_captions/style_captions 列（Dataset作成タブの v5 出力と同名）
-        # caption_col欄は v5では caption列指定に使用: 空=標準列名（メタデータに存在する物のみ渡す）,
-        # "voice列,style列"=個別指定, 1語のみ=voice列のみ使用（style captionなし）
+        # v5: v5コアcodec + voice_captions/style_captions 列（Dataset作成タブの v5 出力と同名）。
+        # v5 に単一 caption 列は無いため caption_col 欄は使わず、標準列名のみ自動検出する。
         # 上流契約（irodori_tts/dataset.py）では caption列は任意（列無し=条件無しで学習）。
         # 標準列が無いのに渡すと「列が見つからない」で止まるため、無い列は渡さない。
         cmd += ["--mode", "model_v5"]
         spk = _s(speaker_col)
         if spk:
             cmd += ["--speaker-column", spk]
-        cap = _s(caption_col)
-        if cap:
-            parts = [p.strip() for p in cap.split(",") if p.strip()]
-            if len(parts) >= 2:
-                cmd += ["--voice-caption-column", parts[0],
-                        "--style-caption-column", parts[1]]
-            elif len(parts) == 1:
-                cmd += ["--voice-caption-column", parts[0]]
-        else:
-            # 標準列名: ローカルメタデータを読める場合は存在する列だけ渡す。
-            # 読めない場合（HFデータセット等）は従来どおり両方渡す（後段の列検証に委ねる）。
-            headers = set(_read_csv_headers(ds_path)) if ds_path else set()
-            for flag, col in (("--voice-caption-column", "voice_captions"),
-                              ("--style-caption-column", "style_captions")):
-                if not headers or col in headers:
-                    cmd += [flag, col]
+        # 標準列名: ローカルメタデータを読める場合は存在する列だけ渡す。
+        # 読めない場合（HFデータセット等）は従来どおり両方渡す（後段の列検証に委ねる）。
+        headers = set(_read_csv_headers(ds_path)) if ds_path else set()
+        for flag, col in (("--voice-caption-column", "voice_captions"),
+                          ("--style-caption-column", "style_captions")):
+            if not headers or col in headers:
+                cmd += [flag, col]
     elif mode == "voice_design":
         cap = _s(caption_col)
         if cap:
@@ -1470,14 +1460,11 @@ def _validate_local_meta_columns(
     # audiofolder は読み込み時に file_name 列を audio 列へリネームする
     mapped = {("audio" if h == "file_name" else h) for h in headers}
     problems = []
-    # model_v5 の Caption欄は「voice列,style列」形式（2列指定）をサポートするため分割して検証する
-    cap_raw = str(caption_col or "").strip()
-    if str(prepare_mode or "").strip().lower() == "model_v5":
-        cap_cols = [c.strip() for c in cap_raw.split(",") if c.strip()]
-    else:
-        cap_cols = [cap_raw]
     checks = [("話者ID", str(speaker_col or "").strip())]
-    checks += [("Caption", c) for c in cap_cols]
+    # model_v5 は caption 列指定欄を使わない（標準列のみ自動検出）ため caption を検証しない。
+    if str(prepare_mode or "").strip().lower() != "model_v5":
+        cap_raw = str(caption_col or "").strip()
+        checks += [("Caption", cap_raw)]
     for label, col in checks:
         if col and col not in mapped:
             problems.append(f"{label}列 '{col}' がメタデータに存在しません")
@@ -1671,6 +1658,27 @@ def _config_from_ui(
     }
 
 
+def _detect_train_generation(config_path) -> str | None:
+    """設定YAML（または生成済みtmp config）の model セクションから学習対象世代を判定する。
+
+    train.py 入口のディスパッチと同じ classify_model_version を使い、'v5' のみを
+    意識したコマンド生成（v5上流CLIに無いオプションを渡さない）に使用する。
+    読めない・判定できない場合は None（従来=レガシー扱い）。
+    """
+    try:
+        p = Path(str(config_path))
+        if not p.is_file():
+            return None
+        cfg = _load_yaml_config(str(p))
+    except Exception:
+        return None
+    model_section = cfg.get("model") if isinstance(cfg, dict) else None
+    if not isinstance(model_section, dict):
+        return None
+    info = model_version.classify_model_version(model_section)
+    return info.key if info is not None else None
+
+
 def _build_train_command(
     manifest, output_dir, config_path,
     use_early_stopping, es_patience, es_min_delta,
@@ -1686,17 +1694,23 @@ def _build_train_command(
     else:
         cmd = [sys.executable, str(BASE_DIR / "train.py")]
 
+    # v5 は train.py 経由で上流 v5 学習パイプライン（irodori_tts.training.cli）へ委譲される。
+    # 上流CLIは --metrics-log-dir / --early-stopping* / --ema-decay / --save-full /
+    # --attention-backend を持たないため、v5 ではこれらを渡さない（学習設定はYAML経由）。
+    is_v5 = _detect_train_generation(config_path) == "v5"
+
     cmd += [
         "--config", str(config_path),
         "--manifest", str(manifest),
         "--output-dir", str(output_dir),
-        "--metrics-log-dir", str(LOGS_DIR),
     ]
-    if use_early_stopping:
+    if not is_v5:
+        cmd += ["--metrics-log-dir", str(LOGS_DIR)]
+    if use_early_stopping and not is_v5:
         cmd += ["--early-stopping",
                 "--early-stopping-patience", str(es_patience),
                 "--early-stopping-min-delta", str(es_min_delta)]
-    if use_ema:
+    if use_ema and not is_v5:
         cmd += ["--ema-decay", str(ema_decay)]
 
     if resume_enabled and str(resume_checkpoint).strip():
@@ -1708,10 +1722,10 @@ def _build_train_command(
         else:
             cmd += ["--resume", resume_checkpoint_path]
 
-    if str(save_mode) in ("Fullのみ", "EMA + Full両方"):
+    if str(save_mode) in ("Fullのみ", "EMA + Full両方") and not is_v5:
         cmd += ["--save-full"]
 
-    if str(attention_backend) and str(attention_backend) != "sdpa":
+    if str(attention_backend) and str(attention_backend) != "sdpa" and not is_v5:
         cmd += ["--attention-backend", str(attention_backend)]
 
     return cmd
@@ -1735,7 +1749,23 @@ def _start_train(
     CONFIGS_DIR.mkdir(parents=True, exist_ok=True)
 
     base_cfg = _load_yaml_config(str(config_path)) if Path(config_path).is_file() else {}
-    base_cfg.update(cfg_data)
+    # 設定ファイルの model セクションが v5 なら、そのまま merge すると UI 既定の
+    # model: {text_heads,...}（v4世代の欄）で上書きされ v5 モデル記述が消えて
+    # train.py の世代判定が「未判定」になる。v5 は model/sampling セクションを
+    # 設定ファイルのまま保ち、train セクションだけ v5 TrainConfig のキーに限定して
+    # UI 値で上書きする（v5 に無い max_latent_steps 等のキーは除外）。
+    if _detect_train_generation(config_path) == "v5":
+        from dataclasses import fields as _dc_fields
+        from irodori_tts.config import TrainConfig as _V5TrainConfig
+        _v5_train_keys = {f.name for f in _dc_fields(_V5TrainConfig)}
+        ui_train = {k: v for k, v in cfg_data.get("train", {}).items() if k in _v5_train_keys}
+        base_cfg["train"] = {**base_cfg.get("train", {}), **ui_train}
+    else:
+        # レガシー: fixed_target_latent_steps は 0 指定がエラーになる（未設定=None）。
+        _ftls = cfg_data.get("train", {}).get("fixed_target_latent_steps")
+        if _ftls is not None and int(_ftls) <= 0:
+            cfg_data["train"]["fixed_target_latent_steps"] = None
+        base_cfg.update(cfg_data)
     with open(tmp_config, "w", encoding="utf-8") as f:
         yaml.dump(base_cfg, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
 
@@ -4834,9 +4864,8 @@ def build_ui() -> gr.Blocks:
                     )
                     if is_v5:
                         status = (
-                            "model_v5: speaker列は任意 / v5 caption列は標準列名 voice_captions,style_captions "
-                            "（列名が異なる場合はCaption欄に「voice列,style列」形式で指定。"
-                            "列が無い場合はcaption無し（条件無し）で学習します） / codec dim32 (v5/v5.1)"
+                            "model_v5: speaker列は任意 / v5 caption列は標準列名 voice_captions,style_captions を自動使用 "
+                            "（列が無い場合はcaption無し（条件無し）で学習します） / codec dim32 (v5/v5.1)"
                         )
                     elif is_v4:
                         status = "model_v4: speaker/caption列は任意（メタデータにある列は自動補完） / codec dim32 (v4/v4.1推奨)"
@@ -4853,7 +4882,11 @@ def build_ui() -> gr.Blocks:
                             visible=(not is_voice), interactive=(not is_voice),
                             value="" if is_voice else None,
                         ),
-                        gr.update(visible=(is_voice or is_v4 or is_v5)),
+                        # v5 に単一 caption 列は無いため欄自体を表示しない（値も空にする）。
+                        gr.update(
+                            visible=(is_voice or is_v4),
+                            value="" if is_v5 else None,
+                        ),
                         gr.update(value=codec_repo),
                         status,
                     )
@@ -4864,7 +4897,7 @@ def build_ui() -> gr.Blocks:
                     outputs=[pm_speaker_col, pm_caption_col, pm_codec_repo, pm_col_status],
                 )
 
-                def _auto_fill_columns(file_path: str, mode: str):
+                def _auto_fill_columns(file_path: str, mode: str, prepare_mode: str = ""):
                     if mode == "HuggingFaceデータセット":
                         return gr.update(), gr.update(), gr.update(), gr.update(), "HFデータセット: 列名を手動で入力してください。"
                     headers = _read_csv_headers(file_path)
@@ -4881,6 +4914,12 @@ def build_ui() -> gr.Blocks:
                     spk_default = next((h for h in ("speaker_id", "speaker") if h in headers), "")
                     cap_default = "caption" if "caption" in headers else ""
                     status = f"✅ 列名を取得しました: {headers}"
+                    # model_v5: caption列（標準列名）の有無を警告だけ出す。列は任意（無し=条件無し学習）で、
+                    # 実行は止めない（prepare_manifest 側でも同じ警告が出る）。
+                    if str(prepare_mode or "").strip().lower() == "model_v5" \
+                            and not ({"voice_captions", "style_captions"} & set(headers)):
+                        status += ("\n⚠️ v5 caption列（voice_captions/style_captions）がメタデータにありません。"
+                                   "caption無し（条件無し）で学習する場合はこのまま実行して構いません。")
                     return (
                         gr.update(choices=audio_choices, value="audio"),
                         gr.update(choices=text_choices, value=text_guess),
@@ -4890,11 +4929,11 @@ def build_ui() -> gr.Blocks:
                     )
 
                 pm_dataset.change(
-                    _auto_fill_columns, inputs=[pm_dataset, pm_data_source],
+                    _auto_fill_columns, inputs=[pm_dataset, pm_data_source, pm_prepare_mode],
                     outputs=[pm_audio_col, pm_text_col, pm_speaker_col, pm_caption_col, pm_col_status],
                 )
                 pm_data_source.change(
-                    _auto_fill_columns, inputs=[pm_dataset, pm_data_source],
+                    _auto_fill_columns, inputs=[pm_dataset, pm_data_source, pm_prepare_mode],
                     outputs=[pm_audio_col, pm_text_col, pm_speaker_col, pm_caption_col, pm_col_status],
                 )
 

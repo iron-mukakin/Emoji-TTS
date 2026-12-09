@@ -6,6 +6,7 @@ gradio_app の純関数だけを検証する（サーバ起動・ネットワー
 import importlib.util
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 _HAS_GRADIO = importlib.util.find_spec("gradio") is not None
@@ -131,19 +132,19 @@ class GradioV5WiringTests(unittest.TestCase):
         self.assertIn("--voice-caption-column", cmd)
         self.assertIn("--style-caption-column", cmd)
 
-    def test_model_v5_custom_column_names(self):
-        cmd = _pm_command("model_v5", caption_col="vc,sc", speaker_col="spk")
-        i = cmd.index("--voice-caption-column")
-        self.assertEqual(cmd[i + 1], "vc")
-        i = cmd.index("--style-caption-column")
-        self.assertEqual(cmd[i + 1], "sc")
+    def test_model_v5_ignores_stale_caption_col_value(self):
+        # v5 に単一 caption 列は無いため caption_col 欄は使わない。
+        # 古いUI値（"caption" 等）が残っていても caption列フラグを一切渡さない。
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "metadata.csv"
+            csv_path.write_text("file_name,text,speaker\na.wav,いう,SPK\n", encoding="utf-8")
+            cmd = _pm_command("model_v5", caption_col="vc,sc", speaker_col="spk",
+                              dataset=str(csv_path))
+        self.assertNotIn("--caption-column", cmd)
+        self.assertNotIn("--voice-caption-column", cmd)
+        self.assertNotIn("--style-caption-column", cmd)
         i = cmd.index("--speaker-column")
         self.assertEqual(cmd[i + 1], "spk")
-
-    def test_model_v5_single_column_means_voice_only(self):
-        cmd = _pm_command("model_v5", caption_col="vc")
-        self.assertIn("--voice-caption-column", cmd)
-        self.assertNotIn("--style-caption-column", cmd)
 
     def test_model_v4_command_unchanged(self):
         # 後方互換: v4 は --mode を付けない従来の挙動のまま
@@ -169,8 +170,8 @@ class GradioV5WiringTests(unittest.TestCase):
             )
         self.assertIsNone(error)
 
-    def test_validate_local_meta_columns_v5_comma_format_accepted(self):
-        # 案内されている「voice列,style列」形式は 2列として検証する（連結名で誤検出しない）。
+    def test_validate_local_meta_columns_v5_stale_caption_value_ignored(self):
+        # v5 は caption 列指定欄を使わないため、古い値（連結形式を含む）は検証しない・誤検出しない。
         with tempfile.TemporaryDirectory() as tmp:
             csv_path = Path(tmp) / "metadata.csv"
             csv_path.write_text(
@@ -183,16 +184,15 @@ class GradioV5WiringTests(unittest.TestCase):
             )
         self.assertIsNone(error)
 
-    def test_validate_local_meta_columns_v5_explicit_bad_column_still_flagged(self):
-        # 明示指定した caption列 が存在しない場合は従来どおり起動前に警告する。
+    def test_validate_local_meta_columns_v5_bad_caption_not_blocking(self):
+        # v5 で caption欄に存在しない列が残っていても起動を止めない（欄は使われない）。
         with tempfile.TemporaryDirectory() as tmp:
             csv_path = Path(tmp) / "metadata.csv"
             csv_path.write_text("file_name,text,speaker\na.wav,いう,SPK\n", encoding="utf-8")
             error = self.gradio_app._validate_local_meta_columns(
                 "local_csv", str(csv_path), "speaker", "vc,sc", prepare_mode="model_v5"
             )
-        self.assertIsNotNone(error)
-        self.assertIn("vc", error)
+        self.assertIsNone(error)
 
     def test_validate_local_meta_columns_v5_present_passes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -217,6 +217,187 @@ class GradioV5WiringTests(unittest.TestCase):
                 "local_csv", str(csv_path), "speaker", "caption", prepare_mode="model_v4"
             )
         self.assertIsNone(error)
+
+
+# --- 学習タブ: v5 世代の config 合成とコマンド生成 ---------------------------------------
+
+_V5_MODEL_SECTION = {
+    "prefix_dim": 768,
+    "prefix_layers": 8,
+    "latent_dim": 32,
+    "model_dim": 128,
+    "num_layers": 2,
+    "num_heads": 4,
+}
+
+
+def _ui_cfg_values(manifest, output_dir):
+    """_config_from_ui の引数（UI値相当）を签名から組み立てる（並び順変更に強い）。"""
+    import inspect
+
+    import gradio_app
+
+    values = {
+        "batch_size": 1, "grad_accum": 1, "num_workers": 0,
+        "persistent_workers": False, "prefetch_factor": 4,
+        "allow_tf32": True, "compile_model": False, "precision": "bf16",
+        "grad_checkpoint": False, "grad_ckpt_store_every": 0,
+        "optimizer": "adamw", "muon_momentum": 0.95,
+        "learning_rate": 1e-4, "weight_decay": 0.01,
+        "adam_beta1": 0.9, "adam_beta2": 0.999, "adam_eps": 1e-8,
+        "lr_scheduler": "wsd", "warmup_steps": 10, "stable_steps": 10, "min_lr_scale": 0.01,
+        "max_steps": 10, "max_text_len": 256,
+        "text_dropout": 0.1, "speaker_dropout": 0.1, "timestep_stratified": True,
+        "max_latent_steps": 750, "fixed_target_latent_steps": 0, "fixed_target_full_mask": False,
+        "log_every": 100, "save_every": 1000,
+        "wandb_enabled": False, "wandb_project": None, "wandb_run_name": None,
+        "valid_ratio": 0.0, "valid_every": 0,
+        "early_stopping": False, "es_patience": 10, "es_min_delta": 0.0,
+        "use_ema": False, "ema_decay": 0.999, "seed": 0,
+    }
+    sig = inspect.signature(gradio_app._config_from_ui)
+    args = []
+    for name in sig.parameters:
+        if name == "manifest":
+            args.append(manifest)
+        elif name == "output_dir":
+            args.append(output_dir)
+        else:
+            args.append(values[name])
+    return args
+
+
+class _FakePopen:
+    """subprocess.Popen の代わり（学習プロセスを実際に起動しない）。"""
+
+    def __init__(self, *a, **k):
+        self.pid = 0
+        self.stdout = iter(())
+
+    def poll(self):
+        return 0
+
+    def wait(self):
+        return 0
+
+
+@unittest.skipUnless(_HAS_GRADIO, "gradio が未インストール")
+class GradioTrainV5Tests(unittest.TestCase):
+    def setUp(self):
+        import gradio_app
+
+        self.gradio_app = gradio_app
+
+    def tearDown(self):
+        self.gradio_app._TRAIN_PROC = None
+
+    def _write_v5_config(self, tmp: Path) -> Path:
+        import yaml
+
+        cfg = {
+            "model": dict(_V5_MODEL_SECTION),
+            "train": {"batch_size": 2, "max_text_len": 512},
+            "sampling": {"full_probability": 0.5},
+        }
+        path = tmp / "train_v5_like.yaml"
+        path.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+        return path
+
+    def test_detect_train_generation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_v5_config(Path(tmp))
+            self.assertEqual(self.gradio_app._detect_train_generation(path), "v5")
+            legacy = Path(tmp) / "legacy.yaml"
+            legacy.write_text("model:\n  text_heads: 8\n", encoding="utf-8")
+            self.assertNotEqual(self.gradio_app._detect_train_generation(legacy), "v5")
+            self.assertIsNone(self.gradio_app._detect_train_generation(Path(tmp) / "nope.yaml"))
+
+    def test_build_train_command_v5_omits_legacy_only_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_v5_config(Path(tmp))
+            cmd = self.gradio_app._build_train_command(
+                "m.jsonl", "out", str(path),
+                True, 10, 0.0,  # early stopping（v5では無視）
+                True, 0.999,   # EMA（v5では無視）
+                True, str(Path(tmp) / "resume.pt"), "EMA + Full両方", 1, "sdpa",
+            )
+        self.assertIn("--config", cmd)
+        self.assertIn("--resume", cmd)  # resume/init-checkpoint は v5 でも従来どおり
+        for flag in ("--metrics-log-dir", "--early-stopping", "--ema-decay",
+                     "--save-full", "--attention-backend"):
+            self.assertNotIn(flag, cmd)
+
+    def test_build_train_command_legacy_keeps_flags(self):
+        cmd = self.gradio_app._build_train_command(
+            "m.jsonl", "out", "configs/does_not_exist.yaml",
+            True, 10, 0.0, True, 0.999,
+            False, "", "Fullのみ", 1, "sdpa",
+        )
+        self.assertIn("--metrics-log-dir", cmd)
+        self.assertIn("--early-stopping", cmd)
+        self.assertIn("--ema-decay", cmd)
+        self.assertIn("--save-full", cmd)
+
+    def test_start_train_v5_preserves_model_and_filters_keys(self):
+        import yaml
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            config_path = self._write_v5_config(tmp_path)
+            configs_dir = tmp_path / "configs"
+            logs_dir = tmp_path / "logs"
+            ga = self.gradio_app
+            ui_args = _ui_cfg_values("m.jsonl", str(tmp_path / "out"))
+            orig = (ga.CONFIGS_DIR, ga.LOGS_DIR)
+            ga.CONFIGS_DIR, ga.LOGS_DIR = configs_dir, logs_dir
+            try:
+                with unittest.mock.patch.object(ga.subprocess, "Popen", _FakePopen):
+                    status, cmd_str = ga._start_train(
+                        "m.jsonl", str(tmp_path / "out"), str(config_path),
+                        False, 10, 0.0, False, 0.999,
+                        False, "", "EMAのみ", 1, "sdpa",
+                        *ui_args,
+                    )
+                written = yaml.safe_load((configs_dir / "_train_tmp.yaml").read_text(encoding="utf-8"))
+            finally:
+                ga.CONFIGS_DIR, ga.LOGS_DIR = orig
+            self.assertTrue(status.startswith("学習開始"))
+            # model / sampling セクションは設定ファイルのまま保たれる（世代判定がv5のまま）
+            self.assertEqual(written["model"], _V5_MODEL_SECTION)
+            self.assertEqual(written["sampling"], {"full_probability": 0.5})
+            # train は v5 TrainConfig のキーに限定して UI 値で上書き
+            self.assertEqual(written["train"]["batch_size"], 1)  # UI値で上書き
+            self.assertEqual(written["train"]["max_text_len"], 256)
+            for legacy_only in ("max_latent_steps", "timestep_stratified",
+                                "fixed_target_latent_steps", "fixed_target_full_mask"):
+                self.assertNotIn(legacy_only, written["train"])
+            # 起動コマンドも v5 形（レガシー専用フラグ無し）
+            self.assertNotIn("--metrics-log-dir", cmd_str)
+
+    def test_start_train_legacy_sanitizes_fixed_target_zero(self):
+        import yaml
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            configs_dir = tmp_path / "configs"
+            logs_dir = tmp_path / "logs"
+            ga = self.gradio_app
+            ui_args = _ui_cfg_values("m.jsonl", str(tmp_path / "out"))
+            orig = (ga.CONFIGS_DIR, ga.LOGS_DIR)
+            ga.CONFIGS_DIR, ga.LOGS_DIR = configs_dir, logs_dir
+            try:
+                with unittest.mock.patch.object(ga.subprocess, "Popen", _FakePopen):
+                    ga._start_train(
+                        "m.jsonl", str(tmp_path / "out"), str(tmp_path / "absent.yaml"),
+                        False, 10, 0.0, False, 0.999,
+                        False, "", "EMAのみ", 1, "sdpa",
+                        *ui_args,
+                    )
+                written = yaml.safe_load((configs_dir / "_train_tmp.yaml").read_text(encoding="utf-8"))
+            finally:
+                ga.CONFIGS_DIR, ga.LOGS_DIR = orig
+            # 0 は「未設定」扱い（train.py が 0 をエラーにするため None に正規化）
+            self.assertIsNone(written["train"]["fixed_target_latent_steps"])
 
 
 if __name__ == "__main__":

@@ -387,7 +387,12 @@ def _resolve_v5_lora_base(args) -> dict | None:
             f"{args.base_model}"
         )
     print("v5 ベースモデルを検出しました。上流 v5 学習経路（irodori_tts.lora.apply_lora）で学習します。")
-    return cfg_dict
+    # 推論用 safetensors の config_json は model config と推論・学習設定
+    # (max_text_len 等 / INFERENCE_CONFIG_KEYS) を平坦に混ぜた表記。
+    # model_config として使うには分離が必須（上流 checkpoint.split_export_config と同じ手順）。
+    from irodori_tts.checkpoint import split_export_config
+    model_part, _inference_part = split_export_config(cfg_dict)
+    return model_part
 
 
 def _run_v5_lora_training(

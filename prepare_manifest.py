@@ -1120,6 +1120,14 @@ def main() -> None:
     args.speaker_columns = _parse_speaker_columns(args.speaker_column)
     args.speaker_id_namespace = _resolve_speaker_namespace(args)
 
+    if args.mode == "model_v5" and not args.voice_caption_column and not args.style_caption_column:
+        # 列自体は任意（caption 無し = 条件無しで学習できる）だが、意図しない見落としを
+        # 気づけるよう警告だけ出す（処理は続行）。
+        print("Warning: model_v5 で caption 列が指定されていません。"
+              "caption 無し（条件無し）の.manifestを生成します。"
+              "メタデータに voice_captions/style_captions 列がある場合は "
+              "--voice-caption-column/--style-caption-column を指定してください。")
+
     flat_data_files: list[str] | None = None
     if args.data_files:
         flat_data_files = []
