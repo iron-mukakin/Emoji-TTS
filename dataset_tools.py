@@ -502,6 +502,7 @@ def slice_audio(
     output_dir.mkdir(parents=True, exist_ok=True)
     saved: list[Path] = []
     total_files = len(audio_files)
+    t_start = time.monotonic()
 
     for file_idx, audio_path in enumerate(audio_files, 1):
         log_fn(f"[{file_idx}/{total_files}] スライス処理: {audio_path.name}")
@@ -577,7 +578,7 @@ def slice_audio(
             torchaudio.save(str(out_path), segment.cpu(), out_sr)
             saved.append(out_path)
 
-    log_fn(f"\nスライス完了: {len(saved)} ファイル → {output_dir}")
+    log_fn(f"\nスライス完了: {len(saved)} ファイル → {output_dir}（所要 {_fmt_elapsed(time.monotonic() - t_start)}）")
     return saved
 
 
@@ -673,11 +674,13 @@ def caption_audio(
         log_fn(f"Whisperモデルキャッシュ: {download_root}")
 
     log_fn(f"Whisperモデル読み込み: {model_name}  device={device}  compute={compute_type}")
+    t_load = time.monotonic()
     if download_root:
         model = WhisperModel(model_name, device=device, compute_type=compute_type,
                              download_root=download_root)
     else:
         model = WhisperModel(model_name, device=device, compute_type=compute_type)
+    log_fn(f"Whisperモデル読み込み完了（{_fmt_elapsed(time.monotonic() - t_load)}）")
 
     if voice_design and speaker_id and not want_speaker:
         log_fn("[INFO] VoiceDesignモードのため speaker_id は無視します。")
@@ -688,6 +691,7 @@ def caption_audio(
     output_manifest.parent.mkdir(parents=True, exist_ok=True)
     records: list[dict] = []
     total = len(audio_files)
+    t_start = time.monotonic()
 
     for idx, audio_path in enumerate(audio_files, 1):
         log_fn(f"[{idx}/{total}] キャプション: {audio_path.name}")
@@ -740,7 +744,7 @@ def caption_audio(
     else:
         _write_jsonl(records, output_manifest)
 
-    log_fn(f"\nキャプション完了: {len(records)}/{total} 件 → {output_manifest}")
+    log_fn(f"\nキャプション完了: {len(records)}/{total} 件 → {output_manifest}（所要 {_fmt_elapsed(time.monotonic() - t_start)}）")
     return records
 
 
@@ -863,6 +867,49 @@ def _extract_acoustic_features(wav_path: Path) -> dict:
     }
 
 
+def _fmt_elapsed(seconds: float) -> str:
+    """経過秒数を 12.3s / 2m05s / 1h02m のような読みやすい文字列にする。"""
+    seconds = max(0.0, float(seconds))
+    if seconds < 60.0:
+        return f"{seconds:.1f}s"
+    minutes, secs = divmod(int(seconds), 60)
+    if minutes < 60:
+        return f"{minutes}m{secs:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h{minutes:02d}m"
+
+
+def _llm_create_with_progress(client, kwargs: dict, log_fn, *, api_provider: str, model: str,
+                             heartbeat_sec: float = 15.0):
+    """chat.completions.create を実行しながら、LLM待ちの沈黙を進捗ログで埋める。
+
+    - 送信直前に [LLM] 送信行（待ち受けが長い場合の切り分け用）
+    - 待機中は heartbeat_sec 秒ごとに経過時間付きハートビット（フリーズでないことの示標）
+    - 応答完了で経過時間を記録
+    例外はそのまま伝播させる（呼び出し側でエラーログを出している）。
+    """
+    import threading
+
+    log_fn(f"  [LLM] リクエスト送信 → {api_provider} model={model} ...")
+    started = time.monotonic()
+    stop = threading.Event()
+
+    def _heartbeat():
+        while not stop.wait(heartbeat_sec):
+            waited = _fmt_elapsed(time.monotonic() - started)
+            log_fn(f"  [LLM] 応答待ち... 待機 {waited}（LLM生成中は正常な処理中です）")
+
+    thread = threading.Thread(target=_heartbeat, daemon=True)
+    thread.start()
+    try:
+        resp = client.chat.completions.create(**kwargs)
+        log_fn(f"  [LLM] 応答取得（{_fmt_elapsed(time.monotonic() - started)}）")
+        return resp
+    finally:
+        stop.set()
+        thread.join(timeout=1.0)
+
+
 def _call_llm_emoji(
     text: str,
     features: dict,
@@ -910,7 +957,9 @@ def _call_llm_emoji(
     }
 
     try:
-        resp = client.chat.completions.create(**kwargs)
+        resp = _llm_create_with_progress(
+            client, kwargs, log_fn, api_provider=api_provider, model=model,
+        )
         caption = resp.choices[0].message.content.strip()
         log_fn(f"  [LLM RAW] {repr(caption[:80])}")   # デバッグ: LLMの生返答を確認
         # 空返答の場合は元テキストをフォールバック
@@ -981,14 +1030,18 @@ def _call_llm_voice_caption(
         model = "local-model"
 
     try:
-        resp = client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt or load_voice_analysis_caption_rules()},
-                {"role": "user", "content": user_message},
-            ],
-            temperature=0.2,
-            max_tokens=120,
+        resp = _llm_create_with_progress(
+            client,
+            {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt or load_voice_analysis_caption_rules()},
+                    {"role": "user", "content": user_message},
+                ],
+                "temperature": 0.2,
+                "max_tokens": 120,
+            },
+            log_fn, api_provider=api_provider, model=model,
         )
         raw_content = resp.choices[0].message.content
         if raw_content is None:
@@ -1193,14 +1246,18 @@ def _call_llm_tags(
         model = "local-model"
 
     try:
-        resp = client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt or load_tag_caption_rules()},
-                {"role": "user", "content": user_message},
-            ],
-            temperature=0.2,
-            max_tokens=1200,
+        resp = _llm_create_with_progress(
+            client,
+            {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt or load_tag_caption_rules()},
+                    {"role": "user", "content": user_message},
+                ],
+                "temperature": 0.2,
+                "max_tokens": 1200,
+            },
+            log_fn, api_provider=api_provider, model=model,
         )
         raw_content = resp.choices[0].message.content
         if raw_content is None:
@@ -1342,6 +1399,7 @@ def emoji_caption(
     log_fn(f"対象件数: {total} 件  API: {api_provider}")
 
     results: list[dict] = []
+    t_start = time.monotonic()
     for idx, rec in enumerate(records, 1):
         file_name = rec.get("file_name", "")
         text      = rec.get("text", "").strip()
@@ -1486,7 +1544,7 @@ def emoji_caption(
         mode_label = "絵文字＋音声分析キャプション"
     else:
         mode_label = "絵文字キャプション（text列のみ）"
-    log_fn(f"\n{mode_label}完了: {len(results)}/{total} 件 → {csv_path}")
+    log_fn(f"\n{mode_label}完了: {len(results)}/{total} 件 → {csv_path}（所要 {_fmt_elapsed(time.monotonic() - t_start)}）")
     return results
 
 

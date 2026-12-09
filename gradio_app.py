@@ -1522,6 +1522,7 @@ def _run_manifest(
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUNBUFFERED"] = "1"  # 実行中のログをリアルタイムにファイルへ流す（ブロック-buffer対策）
         proc = subprocess.Popen(
             cmd_list,
             shell=False,
@@ -1755,6 +1756,7 @@ def _start_train(
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUNBUFFERED"] = "1"  # 実行中のログをリアルタイムにファイルへ流す（ブロック-buffer対策）
         proc = subprocess.Popen(
             cmd_list, shell=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, bufsize=1, encoding="utf-8", errors="replace", env=env,
@@ -2376,6 +2378,7 @@ def _start_dataset_job(*args) -> tuple[str, str]:
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUNBUFFERED"] = "1"  # 実行中のログをリアルタイムにファイルへ流す（ブロック-buffer対策）
         proc = subprocess.Popen(
             cmd_list, shell=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, bufsize=1, encoding="utf-8", errors="replace", env=env,
@@ -2506,6 +2509,7 @@ def _run_emoji_caption_inline(
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUNBUFFERED"] = "1"  # 実行中のログをリアルタイムにファイルへ流す（ブロック-buffer対策）
 
     with _DS_LOG_LOCK:
         log_path = _DS_LOG_PATH

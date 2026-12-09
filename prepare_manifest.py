@@ -643,6 +643,20 @@ def _run_worker(
         streaming=args.streaming,
     )
 
+    # "auto" is the dataset-creation tab's "not configured" sentinel: resolve it
+    # to the dataset's audio feature column instead of looking for a column that
+    # is literally named "auto".
+    if args.audio_column == "auto":
+        audio_cols = [c for c in ds.column_names if isinstance(ds.features.get(c), Audio)]
+        if "audio" in audio_cols:
+            args.audio_column = "audio"
+        elif len(audio_cols) == 1:
+            args.audio_column = audio_cols[0]
+        else:
+            raise ValueError(
+                f"audio column could not be auto-detected (audio feature columns: {audio_cols}); "
+                f"specify --audio-column (available: {ds.column_names})"
+            )
     if args.audio_column not in ds.column_names:
         raise ValueError(f"audio column '{args.audio_column}' not found: {ds.column_names}")
     if args.text_column not in ds.column_names:
