@@ -1,12 +1,12 @@
 # Irodori-TTS (Fork)
 
-[![Model](https://img.shields.io/badge/Model-HuggingFace-yellow)](https://huggingface.co/Aratako/Irodori-TTS-500M-v3)
+[![Model](https://img.shields.io/badge/Model-HuggingFace-yellow)](https://huggingface.co/Aratako/Irodori-TTS-v5-Small)
 [![License: MIT](https://img.shields.io/badge/Code%20License-MIT-green.svg)](LICENSE)
 
 日本語版はこちら → [README_ja.md](README_ja.md)
 
 > **This project is a fork of [Aratako/Irodori-TTS](https://github.com/Aratako/Irodori-TTS).**
-> The fork ports the v4-Small / v3-VoiceDesign architecture family (pretrained text encoder, Duration Predictor, caption conditioning, quantized checkpoints, Speaker Inversion) from upstream into both the inference and training code paths, while keeping fork-exclusive features (LoRA training, model/LoRA merging, EMA, dataset tools, extended Gradio GUI).
+> The fork adopts the upstream **v5 Small** core (split voice/style captions, inline tags, continuation) as the current inference and training path, while keeping full support for the v1–v4 generations (v4-Small / v3-VoiceDesign etc.) through the legacy path (`irodori_tts/legacy_v4/`) — inference, training, LoRA training and merging included. Fork-exclusive features (LoRA training, model/LoRA merging, EMA, dataset tools, extended Gradio GUI, version management) remain available.
 > Model weights are subject to the license of each Hugging Face model card. Models are downloaded automatically on first launch.
 
 Training and inference code for **Irodori-TTS**, a Flow Matching-based Text-to-Speech model. The architecture and training design largely follow [Echo-TTS](https://jordandarefsky.com/blog/2025/echo/), using [DACVAE](https://github.com/facebookresearch/dacvae) continuous latents as the generation target.
@@ -15,54 +15,82 @@ Training and inference code for **Irodori-TTS**, a Flow Matching-based Text-to-S
 
 ## Features
 
+### v5 (current core, upstream-based)
+
+- **Multi-version Model Support** — one codebase for v1 / v2 / v3 / v2 & v3-VoiceDesign / v4-Small / v4.1-Small / **v5-Small** checkpoints. The generation is detected from the checkpoint's embedded config: v5 runs on the upstream-derived `irodori_tts/` core, v1–v4 on `irodori_tts/legacy_v4/` (see the model support table below)
+- **Voice caption / Style caption** — describe the speaker and the delivery (emotion, pace, manner) as two separate natural-language captions (`--voice-caption` / `--style-caption`); combinable with a speaker reference
+- **Voice cloning** — from reference audio (single / multiple concatenated), precomputed latents, or a Speaker Inversion embedding
+- **Inline tags** — `[soft breathy giggle]` free-form descriptions and the seven scoped tags (`<whisper>`, `<emphasis>`, `<soft>`, `<fast>`, `<slow>`, `<stress>`, `<forceful>`, each with a closing tag) inside the text; frequent tags are listed in [docs/tags.csv](docs/tags.csv)
+- **Continuation** — generate what follows an existing recording, given the recording and its transcript (`--continuation-wav` / `--original-text`)
+- **Up to 60 seconds per generation** — a single pass up to the training clip length (60 s for v5); automatic length via the Duration Predictor, manual control via `--seconds` / `--duration-scale`
+- **MeanFlow Distillation (v5 / v4.1)** — distill an RF-trained checkpoint into a few-step student (`configs/train_v5_small_meanflow.yaml` for v5, `configs/train_v4_small_meanflow.yaml` for v4.1). MeanFlow checkpoints are sampled automatically at 4 NFE
+- **Fine-tuning (v5)** — full fine-tuning, LoRA, and Speaker Inversion (`.speaker.safetensors`, used with `--ref-embed`); five `configs/train_v5_*.yaml` presets bundled
+- **Quantization** — create (via `quantize_checkpoint.py`) and load INT8 / INT4 / FP8 torchao checkpoints (`--extra quantization` required)
+
+### Fork-exclusive & legacy (v1–v4) features
+
 - **Flow Matching TTS** — Rectified Flow Diffusion Transformer (RF-DiT) over continuous DACVAE latents
-- **Multi-version Model Support** — One codebase for v1 / v2 / v3 / v2 & v3-VoiceDesign / v4-Small / v4.1-Small checkpoints; codec and conditioning layout are auto-detected on load (see the model support table below)
-- **Quantized Checkpoint Loading** — torchao-quantized v4-Small-Quantized checkpoints (int8 weight-only / int8 dynamic / int4 / float8) for inference (`--extra quantization` required)
-- **Voice Cloning** — Zero-shot voice cloning from reference audio
-- **Voice Design (Caption Conditioning)** — Describe voice style/emotion in natural language. v3-VoiceDesign / v4-Small support 3-factor control: text + reference speech + caption
-- **Duration Predictor** — Automatic output length on supported models; manual control via `--seconds` / `--duration-scale`
-- **Speaker Inversion (v4 family)** — Trainable speaker tokens that replace the reference-latent speaker encoder (`.speaker.safetensors`); full training (`train.py` + `configs/train_v4_small_speaker_inversion.yaml`), inference (`infer.py --ref-embed`), and a Gradio reference tab are supported
-- **Pretrained Text Encoder (v4 family)** — Loads pretrained backbone + projector (v4-Small/v4.1-Small use `sbintuitions/modernbert-ja-310m`); separate lower LR for the backbone, and the encoder config is embedded into saved checkpoints for offline re-loading
-- **MeanFlow Distillation Training (v4.1)** — `train_mode: meanflow_distill` distills an RF-trained checkpoint into a few-step student (default 4 NFE, `configs/train_v4_small_meanflow.yaml`); only the DiT is trained while the teacher produces targets via CFG-fused online Euler rollout. MeanFlow checkpoints are sampled automatically at 4 NFE during inference (see `docs/meanflow.md`)
-- **Emoji Style Control** — Emotion and sound-effect control via emojis in the input text (38 types, `EMOJI_ANNOTATIONS` compatible)
-- **Emotion Style Presets** — One-click presets (Normal / Strong / Calm / Bright / Whisper) with fine-grained CFG control
-- **Speaker Library** — Register reference audio as named speaker profiles (`speakers/`) and reuse them
-- **Multi-Candidate Generation** — Up to 8 candidates per run (batched sampling)
-- **Multiline Split Generation** — Per-line individual output, or concatenation with silence gaps
-- **Watermarking** — SilentCipher (dim32) / DACVAE (dim128), toggleable in UI and CLI
-- **LoRA Fine-tuning** — `peft`-based adapters with resume, EMA, Early Stopping, per-module disable, adapter merge/bake-in
-- **Full Fine-tuning** — Multi-GPU DDP, Muon/AdamW/Lion/AdEMAMix/SGD, WSD/Cosine schedulers, gradient checkpointing (with `store_every` partial activation retention), TensorBoard & metrics logging
+- **Voice Cloning (v1–v4)** — zero-shot voice cloning from reference audio
+- **Voice Design (caption conditioning, v2 & v3-VoiceDesign / v4 family)** — describe voice style/emotion in natural language. v3-VoiceDesign / v4-Small support 3-factor control: text + reference speech + caption
+- **Duration Predictor (v3 and later)** — automatic output length on supported models
+- **Speaker Inversion (v4 family & v5)** — trainable speaker tokens that replace the reference-latent speaker encoder (`.speaker.safetensors`); training, inference (`infer.py --ref-embed`), and a Gradio reference tab are supported
+- **Pretrained Text Encoder (v4 family)** — loads pretrained backbone + projector (v4-Small/v4.1-Small use `sbintuitions/modernbert-ja-310m`); separate lower LR for the backbone, and the encoder config is embedded into saved checkpoints for offline re-loading
+- **Emoji Style Control (v1–v4)** — emotion and sound-effect control via emojis in the input text (`EMOJI_ANNOTATIONS` compatible, see `docs/EMOJI_ANNOTATIONS.md`)
+- **Emotion Style Presets** — one-click presets (Normal / Strong / Calm / Bright / Whisper) with fine-grained CFG control
+- **Speaker Library** — register reference audio as named speaker profiles (`speakers/`) and reuse them
+- **Multi-Candidate Generation** — up to 8 candidates per run (batched sampling)
+- **Multiline Split Generation** — per-line individual output, or concatenation with silence gaps
+- **Watermarking** — SilentCipher (v5 / dim32 models) / DACVAE (dim128), toggleable in UI and CLI where supported
+- **LoRA Fine-tuning (v1–v5)** — `peft`-based adapters with resume, EMA, Early Stopping, per-module disable, adapter merge/bake-in (v5 bases supported; defaults are the upstream `diffusion_attn` preset with `auto` targets)
+- **Full Fine-tuning** — Multi-GPU DDP, Muon/AdamW/Lion/AdEMAMix/SGD, WSD/Cosine schedulers, gradient checkpointing (with `store_every` partial activation retention), TensorBoard & metrics logging (legacy path; v5 trains through the upstream pipeline)
 - **Dataset Tools** — Silero VAD slicing, Whisper captioning, LLM-based emoji annotation, and VoiceDesign "voice analysis caption" generation
-- **Model Merging** — Weighted Average, SLERP, Task Arithmetic, per-group partial merge, LoRA-style difference injection (v3-family compatible)
-- **Gradio Web UI / Dark Mode** — All features accessible from a single GUI
+- **Model Merging** — Weighted Average, SLERP, Task Arithmetic, per-group partial merge, LoRA-style difference injection (v1–v5; cross-generation merges are rejected)
+- **Gradio Web UI / Dark Mode** — all features accessible from a single GUI
 
 ---
 
 ## Model Support
 
-The loaded checkpoint's metadata (`model_config` / `text_encoder_config_json` / quantization metadata) determines the model variant automatically.
+The loaded checkpoint's metadata (`model_config` / `text_encoder_config_json` / quantization metadata) determines the model generation and conditioning automatically. v5 runs on the upstream-derived core; v1–v4 run on `irodori_tts/legacy_v4/`.
 
 | Model | Hugging Face repo | Codec (latent dim) | Conditioning | Duration<br>Predictor | Inference | Full training | LoRA training |
 |---|---|---|---|---|---|---|---|
-| v1 | `Aratako/Irodori-TTS-500M` | `facebook/dacvae-watermarked` (dim128) | Text + Reference | – | ✅ | ✅ | ✅ |
-| v2 | `Aratako/Irodori-TTS-500M-v2` | `Aratako/Semantic-DACVAE-Japanese-32dim` (dim32) | Text + Reference | – | ✅ | ✅ | ✅ |
-| v2-VoiceDesign | `Aratako/Irodori-TTS-500M-v2-VoiceDesign` | same as above (dim32) | Text + Caption | – | ✅ | ✅ | ✅ |
+| **v5-Small** | `Aratako/Irodori-TTS-v5-Small` | `Aratako/Semantic-DACVAE-Japanese-32dim` (dim32) | Text + Voice/Style captions + Reference + Continuation (inline tags) | ✅ | ✅ | ✅ | ✅ |
+| v4.1-Small | `Aratako/Irodori-TTS-v4.1-Small` (Gradio default) | same as above (dim32) | Text + Reference + Caption + Speaker tokens | ✅ | ✅ | ✅ | ✅ |
+| v4-Small | `Aratako/Irodori-TTS-v4-Small` | same as above (dim32) | Text + Reference + Caption + Speaker tokens | ✅ | ✅ | ✅ | ✅ |
 | v3 | `Aratako/Irodori-TTS-500M-v3` | same as above (dim32) | Text + Reference | ✅ | ✅ | ✅ | ✅ |
 | v3-VoiceDesign | `Aratako/Irodori-TTS-600M-v3-VoiceDesign` | same as above (dim32) | Text + Reference + Caption | ✅ | ✅ | ✅ | ✅ |
-| v4-Small | `Aratako/Irodori-TTS-v4-Small` | same as above (dim32) | Text + Reference + Caption + Speaker tokens | ✅ | ✅ | ✅ | ✅ |
-| v4.1-Small | `Aratako/Irodori-TTS-v4.1-Small` (default) | same as above (dim32) | Text + Reference + Caption + Speaker tokens | ✅ | ✅ | ✅ | ✅ |
+| v2 | `Aratako/Irodori-TTS-500M-v2` | same as above (dim32) | Text + Reference | – | ✅ | ✅ | ✅ |
+| v2-VoiceDesign | `Aratako/Irodori-TTS-500M-v2-VoiceDesign` | same as above (dim32) | Text + Caption | – | ✅ | ✅ | ✅ |
+| v1 | `Aratako/Irodori-TTS-500M` | `facebook/dacvae-watermarked` (dim128) | Text + Reference | – | ✅ | ✅ | ✅ |
 
 **Notes**
 
-- **Quantized checkpoints** (torchao format, e.g. `Aratako/Irodori-TTS-v4-Small-Quantized`) are **inference-only**. Loading them requires `uv sync --extra quantization` (torchao). They cannot be used with `--init-checkpoint` for training — train on the full-precision base, merge, then quantize.
-- Manifest preparation modes: `model_v1` (dim128) / `model_v2` / `model_v3` / `model_v4` (default; speaker + caption columns) / `voice_design` (caption column required).
-- Training configs can set `use_caption_condition`, `use_duration_predictor`, `text_encoder_type: pretrained`, etc. in the `model:` section of the YAML.
+- **Quantized checkpoints** (torchao format, e.g. `Aratako/Irodori-TTS-v5-Small-Quantized` or `Aratako/Irodori-TTS-v4-Small-Quantized`) are **inference-only**. Loading them requires `uv sync --extra quantization` (torchao). They cannot be used with `--init-checkpoint` for training — train on the full-precision base, merge, then quantize.
+- Manifest preparation modes (`prepare_manifest.py` / Prepare Manifest tab): `model_v1` (dim128) / `model_v2` / `model_v3` / `model_v4` (default; speaker + caption columns) / `voice_design` (caption column required). **There is no `model_v5` mode yet**, but the dim32 latents are shared with v5: generate a manifest with `model_v4` and add `voice_captions` / `style_captions` to each row (see the [v5 training workflow](#v5-training-workflow)).
+- Training configs can set `use_caption_condition`, `use_duration_predictor`, `text_encoder_type: pretrained`, etc. in the `model:` section of the YAML (v1–v4 legacy path). v5 training configs follow the upstream schema ([docs/parameters.md](docs/parameters.md)).
 - **v4-Large training configs** — `configs/train_v4_large.yaml` / `configs/train_v4_large_duration.yaml` are bundled (pretrained text encoder `google/t5gemma-2-1b-1b`, Muon for both the main model and the pretrained text encoder). The upstream HF release is still forthcoming, so only the configs are provided (no model code changes required).
-- **MeanFlow checkpoints** — Checkpoints produced by `train_mode: meanflow_distill` carry `flow_parameterization: meanflow` in their metadata; inference (infer.py / Gradio) automatically uses the 4 NFE sampler. Runtime CFG is ignored (CFG is fused into the teacher target during training).
+- **MeanFlow checkpoints** — checkpoints produced by distillation carry `flow_parameterization: meanflow` in their metadata; inference (infer.py / Gradio) automatically uses the 4 NFE sampler. Runtime CFG is ignored (CFG is fused into the teacher target during training). For v5 use `configs/train_v5_small_meanflow.yaml`; for v4.1, `configs/train_v4_small_meanflow.yaml` (legacy details in `docs/meanflow.md`).
+- **Running v5 and v1–v4 side by side** — every entry script (`infer.py`, `train.py`, `lora_train.py`, `merge.py`, `lora_merge.py`, `convert_checkpoint_to_safetensors.py`, `quantize_checkpoint.py`) is a shared entry point with generation detection. Mixing generations (v5 ↔ v1–v4) in merges or conversions is rejected with an explicit error.
 
 ---
 
 ## Architecture
+
+### v5 (current core)
+
+A v5 model has five conditions, each optional: the text, a speaker reference, a Voice caption, a Style caption, and the preceding audio of a continuation.
+
+1. **Text encoder** — a pretrained ModernBERT backbone (`sbintuitions/modernbert-ja-310m`) + projector; the scoped tags are control tokens added to its vocabulary
+2. **Caption encoder** — a second, independent ModernBERT backbone encoding the Voice caption and the Style caption separately, each with its own projector
+3. **Speaker reference encoder** — a Transformer over patched reference latents
+4. **Prefix encoder** — a Transformer of the same design over the preceding audio of a continuation
+5. **Diffusion Transformer** — joint-attention blocks with separate key/value projections per condition, low-rank AdaLN timestep conditioning, half-RoPE, and SwiGLU MLPs
+6. **Duration Predictor** — a tag-aware predictor of the output length
+
+Audio is represented by the 32-dimensional latents of [Semantic-DACVAE-Japanese-32dim](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim) at 25 frames per second, decoded to a 48 kHz waveform. See [docs/architecture.md](docs/architecture.md) (figure: `docs/images/architecture.svg`).
+
+### v1–v4 (legacy path, `irodori_tts/legacy_v4/`)
 
 The model consists of up to four main components (availability varies by model generation):
 
@@ -119,6 +147,44 @@ Access the UI at `http://localhost:7860`. If no checkpoint is found, `Aratako/Ir
 
 ### CLI Inference
 
+`infer.py` detects the checkpoint's generation and runs with the v5 or the legacy (v1–v4) option set.
+
+v5 — a voice from a caption (with a style):
+
+```bash
+uv run python infer.py \
+  --hf-checkpoint Aratako/Irodori-TTS-v5-Small \
+  --text "こんにちは、私はAIです。これは音声合成のテストです。" \
+  --voice-caption "落ち着いた低めの声の男性" \
+  --style-caption "穏やかに、ゆっくりと話す" \
+  --output-wav outputs_gradio/sample.wav
+```
+
+v5 — a cloned voice with inline tags:
+
+```bash
+uv run python infer.py \
+  --hf-checkpoint Aratako/Irodori-TTS-v5-Small \
+  --text "[soft breathy giggle]そんなこと、<whisper>誰にも言わないでね</whisper>。" \
+  --ref-wav path/to/reference.wav \
+  --output-wav outputs_gradio/sample_tags.wav
+```
+
+v5 — continuation (`--text` is only what is spoken next):
+
+```bash
+uv run python infer.py \
+  --hf-checkpoint Aratako/Irodori-TTS-v5-Small \
+  --original-text "元の音声で読み上げている文章です。" \
+  --continuation-wav path/to/original.wav \
+  --text "これはその続きとして生成する文章です。" \
+  --output-wav outputs_gradio/sample_continuation.wav
+```
+
+How to write v5 captions and tags is explained in [docs/inference.md](docs/inference.md).
+
+v1–v4 (legacy path) — voice cloning from reference audio:
+
 ```bash
 uv run python infer.py \
   --hf-checkpoint Aratako/Irodori-TTS-500M-v3 \
@@ -138,7 +204,7 @@ uv run python infer.py \
   --output-wav outputs_gradio/sample.wav
 ```
 
-Without reference audio (unconditional):
+v1–v4 without reference audio (`--no-ref`):
 
 ```bash
 uv run python infer.py \
@@ -148,7 +214,17 @@ uv run python infer.py \
   --output-wav outputs_gradio/sample.wav
 ```
 
-v4 with a Speaker Inversion embedding (no reference audio needed; produced by `--speaker-inversion` training):
+Local checkpoints (`.pt` / `.safetensors` / quantized safetensors) are also supported (the same applies to v5):
+
+```bash
+uv run python infer.py \
+  --checkpoint checkpoints/Aratako_Irodori-TTS-500M-v3/model.safetensors \
+  --text "今日はいい天気ですね。" \
+  --ref-wav path/to/reference.wav \
+  --output-wav outputs_gradio/sample.wav
+```
+
+With a Speaker Inversion embedding (no reference audio needed; produced by `--speaker-inversion` training for the v4 family and v5):
 
 ```bash
 uv run python infer.py \
@@ -159,40 +235,36 @@ uv run python infer.py \
   --output-wav outputs_gradio/sample.wav
 ```
 
-Local checkpoints (`.pt` / `.safetensors` / quantized safetensors) are also supported:
-
-```bash
-uv run python infer.py \
-  --checkpoint checkpoints/Aratako_Irodori-TTS-500M-v3/model.safetensors \
-  --text "今日はいい天気ですね。" \
-  --ref-wav path/to/reference.wav \
-  --output-wav outputs_gradio/sample.wav
-```
-
 ---
 
 ## Inference Parameters (infer.py)
 
+`infer.py` detects the checkpoint's generation and switches its option set accordingly (`--help` output is per generation as well). Options are split into shared, v5-only, and v1–v4-only.
+
+### Shared by all generations
+
 | Parameter | Default | Description |
 |---|---|---|
-| `--checkpoint` / `--hf-checkpoint` | *(required, mutually exclusive)* | Local checkpoint / HF repo ID |
-| `--text` | *(required)* | Text to synthesize (emoji style control supported) |
-| `--caption` | `None` | Caption (style description) for VoiceDesign models |
-| `--ref-wav` / `--ref-wavs` / `--ref-latent` / `--ref-latents` / `--ref-embed` / `--no-ref` | *(optional, mutually exclusive)* | Reference audio (single / multiple concatenated) / pre-computed latent (.pt) (single / multiple concatenated) / Speaker Inversion embedding (`.speaker.safetensors`, v4) / unconditional. Speaker-conditioned checkpoints require one of these or `--no-ref` |
-| `--max-ref-seconds` | `None` (auto) | Maximum reference duration. Defaults to the checkpoint recommendation (120s for v4, 30s for legacy). <=0 disables the cap |
+| `--checkpoint` / `--hf-checkpoint` | *(required, mutually exclusive)* | Local checkpoint (`.pt` / `.safetensors`) / HF repo ID (`repo/subfolder` selects quantized variants) |
+| `--text` | *(required)* | Text to synthesize (v5: inline tags / v1–v4: emoji style control) |
+| `--ref-wav` / `--ref-wavs` / `--ref-latent` / `--ref-latents` / `--ref-embed` | *(optional, mutually exclusive)* | Reference audio (single / multiple concatenated) / pre-computed latent (.pt) (single / multiple concatenated) / Speaker Inversion embedding (`.speaker.safetensors`, v4 family & v5) |
+| `--max-ref-seconds` | `None` (auto) | Maximum reference duration. Defaults to the cap the checkpoint was trained with (120 s for v5 / v4, 30 s for older checkpoints). <=0 disables the cap |
 | `--ref-normalize-db` | `-16.0` | Reference loudness normalization target (`none` to disable) |
 | `--ref-ensure-max` | `True` | Scale reference down only when peak exceeds 1.0 |
+| `--max-text-len` | checkpoint value → training default | Maximum text conditioning token length (v5 default 1024 / legacy default 256) |
+| `--lora-adapter` | `None` | Dynamically apply a PEFT adapter per request (not merged into the base checkpoint) |
+| `--model-device` / `--codec-device` | auto | Device (`cuda` / `mps` / `xpu` / `cpu`) |
+| `--model-precision` / `--codec-precision` | `fp32` | Precision (`fp32` / `bf16`) |
+| `--codec-repo` | `Aratako/Semantic-DACVAE-Japanese-32dim` | Decoding codec (auto-selected to match the model) |
+| `--codec-deterministic-encode/-decode` | `True` | Deterministic DACVAE encode/decode paths |
 | `--num-steps` | `None` (auto) | Number of Euler integration steps. Auto-selected when omitted: 4 for MeanFlow checkpoints / 40 for RF checkpoints |
 | `--t-schedule-mode` / `--sway-coeff` | `linear` / `-1.0` | RF sampler timestep schedule (`sway` = denser at low-noise side) and its coefficient |
 | `--num-candidates` | `1` | Candidates generated per batched pass |
 | `--decode-mode` | `sequential` | Candidate decoding (`sequential` = lower VRAM / `batch` = faster) |
-| `--seconds` | `None` | Manual output length (Duration Predictor used when omitted; 30 s fallback without one) |
+| `--seconds` | `None` | Manual output length (Duration Predictor used when the checkpoint has one) |
 | `--duration-scale` | `1.0` | Multiplier on predicted duration (>1 longer, <1 shorter) |
-| `--cfg-scale-text` | `3.0` | CFG scale for text conditioning |
-| `--cfg-scale-caption` | `3.0` | CFG scale for caption conditioning |
-| `--cfg-scale-speaker` | `5.0` | CFG scale for speaker conditioning |
-| `--cfg-guidance-mode` | `independent` | CFG mode: `independent` / `joint` / `alternating` |
-| `--cfg-min-t` / `--cfg-max-t` | `0.5` / `1.0` | Timestep range where CFG is applied |
+| `--cfg-scale-text` / `--cfg-scale-speaker` | `3.0` / `5.0` \* | CFG scale for text / speaker conditioning |
+| `--cfg-min-t` / `--cfg-max-t` | `0.5` / `1.0` \* | Timestep range where CFG is applied |
 | `--context-kv-cache` | `True` | Cache text/speaker KV projections across steps |
 | `--truncation-factor` | `None` | Initial noise scaling (expression range control) |
 | `--rescale-k` / `--rescale-sigma` | `None` | Temporal score rescaling (Xu et al. 2025) |
@@ -200,18 +272,43 @@ uv run python infer.py \
 | `--speaker-kv-min-t` | `0.9` | Timestep at which speaker KV scaling stops |
 | `--speaker-kv-max-layers` | `None` | Number of leading layers to apply speaker KV scale |
 | `--speaker-uncond-mode` | `mask` | Unconditional speaker embedding formulation (`mask` = zero / `noise` = Gaussian noise) |
-| `--max-text-len` / `--max-caption-len` | checkpoint value → 256 | Maximum conditioning token lengths |
-| `--model-device` / `--codec-device` | auto | Device (`cuda` / `mps` / `xpu` / `cpu`) |
-| `--model-precision` / `--codec-precision` | `fp32` | Precision (`fp32` / `bf16`) |
-| `--enable-watermark` | `False` | Watermark embedding (dim32 = SilentCipher / dim128 = DACVAE) |
-| `--codec-repo` | `Aratako/Semantic-DACVAE-Japanese-32dim` | Decoding codec (auto-selected to match the model) |
-| `--lora-path` / `--lora-scale` / `--lora-disabled-modules` | `None` / `1.0` / `""` | LoRA adapter loading, scaling, per-module disable |
-| `--lora-adapter` | `None` | Dynamically apply a PEFT adapter per request (not merged into the base checkpoint) |
-| `--compile-model` / `--compile-dynamic` | `False` | Enable torch.compile |
 | `--trim-tail` | `True` | Trim trailing silence via flattening heuristic |
 | `--tail-window-size` / `--tail-std-threshold` / `--tail-mean-threshold` | `20` / `0.05` / `0.1` | Tail trimming thresholds |
 | `--seed` | random | Random seed for reproducibility |
 | `--show-timings` | `True` | Print per-stage timings |
+
+\* These defaults are the legacy-path values. The v5-path defaults follow the SamplingRequest defaults in [docs/parameters.md](docs/parameters.md).
+
+### v5-only options
+
+| Parameter | Default | Description |
+|---|---|---|
+| `--voice-caption` | `None` | Voice description (mutually exclusive with speaker references) |
+| `--style-caption` | `None` | Delivery/emotion/pace description (combinable with any voice source) |
+| `--max-voice-len` / `--max-style-len` | checkpoint value → 256 | Maximum caption token lengths |
+| `--original-text` | `None` | Transcript of the continuation audio (`--text` is only the new text) |
+| `--continuation-wav` / `--continuation-latent` | `None` | Existing audio (wav / latent .pt) to continue from; only the new speech is output. A continuation is at most 59 s long |
+| `--max-seconds` | checkpoint training clip length | Upper bound for generated audio (60 s in the released v5 configuration; can be lowered) |
+| `--cfg-scale-voice` / `--cfg-scale-style` / `--cfg-scale-tag` | see docs/parameters.md | CFG scales for the voice / style / all inline tags |
+| `--cfg-min-t-voice` / `--cfg-min-t-style` / `--cfg-min-t-tag` | see docs/parameters.md | Per-condition CFG start timestep (t=1 is noise; text/reference use `--cfg-min-t`) |
+| `--cfg-guidance-mode` | `independent` | `independent` / `alternating` only (`joint` is legacy-only) |
+| `--split-rare-tokens` | `False` | Encode the text without rare long tokens of the modernbert tokenizer (captions and tags unaffected). The rule was tuned on v4.1 and is not yet evaluated on v5 |
+
+### v1–v4 (legacy path) options
+
+| Parameter | Default | Description |
+|---|---|---|
+| `--caption` | `None` | Caption for VoiceDesign models (v5 uses `--voice-caption` / `--style-caption` instead) |
+| `--no-ref` | — | Run without speaker reference conditioning (in v5, simply omitting the reference options leaves the voice unconstrained) |
+| `--max-caption-len` | checkpoint value → `--max-text-len` | Maximum caption conditioning token length |
+| `--cfg-scale-caption` | `3.0` | CFG scale for caption conditioning |
+| `--cfg-guidance-mode` | `independent` | `independent` / `joint` / `alternating` |
+| `--cfg-scale` | — | Deprecated. If set, overrides the text/caption/speaker CFG scales |
+| `--lora-path` / `--lora-scale` / `--lora-disabled-modules` | `None` / `1.0` / `""` | LoRA adapter loading, scaling, per-module disable (v5 uses `--lora-adapter` only) |
+| `--compile-model` / `--compile-dynamic` | `False` | Enable torch.compile |
+| `--enable-watermark` | `False` | DACVAE watermark branch (dim128 models). For v5/dim32 models SilentCipher is attempted automatically |
+
+The v5 control guide (tags, captions, guidance) is [docs/inference.md](docs/inference.md); the full option definitions are in [docs/parameters.md](docs/parameters.md).
 
 ---
 
@@ -219,14 +316,15 @@ uv run python infer.py \
 
 ### Tab 1: Inference (🔊)
 
-- **Model loading** — Select a checkpoint under `checkpoints/`, or download directly by HF repo ID. Device, precision, and watermark toggle. Codec auto-selection by latent dim; quantized checkpoints are detected automatically.
+- **Model loading** — Select a checkpoint under `checkpoints/`, or download directly by HF repo ID. Device and precision selection. Codec auto-selection, quantized checkpoint detection, and model generation (v5 / v1–v4) detection are automatic and shown in the header.
 - **LoRA adapter** — Select an adapter under `lora/`, adjust scale (0.0–2.0), disable specific modules.
-- **Reference audio** — ① Direct upload ② Speaker library ③ Speaker registration (saves `ref.wav` / `ref.pt` / `profile.json` under `speakers/{name}/`) ④ Speaker Inversion embedding (select a `*.speaker.safetensors` produced by v4 speaker-inversion training; no reference audio needed).
-- **Voice Design** — Caption field and caption CFG appear only when a caption-compatible model is loaded.
+- **Reference audio** — ① Direct upload ② Speaker library ③ Speaker registration (saves `ref.wav` / `ref.pt` / `profile.json` under `speakers/{name}/`) ④ Speaker Inversion embedding (select a `*.speaker.safetensors` produced by v4-family / v5 speaker-inversion training; no reference audio needed).
+- **v5 section** — Shown only when a v5 checkpoint is loaded: Voice caption / Style caption fields, continuation (original audio + transcript), tag completion in the text field (suggestions from [docs/tags.csv](docs/tags.csv), scoped-tag buttons), and the Voice / Style / tag CFG controls.
+- **Voice Design** — Caption field and caption CFG appear only when a legacy caption-compatible model is loaded.
 - **Emotion style presets** — Normal / Strong / Calm / Bright / Whisper.
 - **Style sliders** — Text expressiveness, emotion strength, speaker adherence, expression range.
 - **Sampling** — Steps (0=auto: MeanFlow=4 / RF=40, or 1–120), seed, candidate count (1–8), multiline split generation (individual / concatenated with silence gaps).
-- **CFG settings** — Guidance mode, text/caption/speaker CFG, timestep range, KV cache, score rescaling, speaker KV scale.
+- **CFG settings** — Guidance mode, text/speaker CFG, timestep range, KV cache, score rescaling, speaker KV scale.
 - Generated audio is saved under `outputs_gradio/`.
 
 ### Tab 2: Prepare Manifest (📂)
@@ -242,6 +340,8 @@ Data sources: local CSV (`audiofolder` format), local JSONL, or Hugging Face dat
 | `model_v2` | dim32 | Speaker-conditioned, for v2 models |
 | `model_v1` | dim128 | Speaker-conditioned, for v1 models |
 | `voice_design` | dim32 | Caption-conditioned (caption column required) |
+
+> **v5 manifests**: There is no `model_v5` mode yet. For v5 training, generate latents (dim32 is shared with v5) and a manifest with `model_v4` mode, then add `voice_captions` / `style_captions` (lists of strings) to each row. See the [v5 training workflow](#v5-training-workflow).
 
 ```bash
 # CLI equivalent
@@ -263,7 +363,7 @@ Output manifest format:
 
 ### Tab 3: Training (🏋️)
 
-Full fine-tuning with optional Multi-GPU DDP.
+Full fine-tuning with optional Multi-GPU DDP. `train.py` detects the model generation from `--config`: **v5 configs are delegated to the upstream training pipeline (`irodori_tts/training/`)**, while v1–v4 train with the legacy implementation. When a v5 config is selected, the EMA, validation, Early Stopping and metrics-logging rows below are unavailable (the v5 pipeline has no such options; see [docs/training.md](docs/training.md) for the v5 workflow).
 
 | Group | Options |
 |---|---|
@@ -307,17 +407,17 @@ Trains a LoRA adapter on top of a frozen base model (`peft` bundled).
 
 | Setting | Default | Description |
 |---|---|---|
-| Model version | `auto` | `auto` detects the version from the base checkpoint; the detected version is shown in the UI. Selecting a version explicitly switches the LoRA defaults |
+| Model version | `auto` | `auto` detects the version from the base checkpoint; the detected version is shown in the UI (v5 bases supported). Selecting a version explicitly switches the LoRA defaults |
 | LoRA rank | `16` | Low-rank dimension |
 | lora_alpha | `32.0` | Scaling factor |
 | lora_dropout | `0.05` | Dropout rate |
-| Target modules | `auto` | `auto` = per-version default (v1–v3: `wq,wk,wv,wo` / v4: diffusion-attention-only regex incl. `wk_text/wv_text/wk_speaker/wv_speaker/wk_caption/wv_caption`, pretrained backbone excluded). Comma-separated lists and a single `^`-anchored regex are also accepted |
-| modules_to_save | `auto` | Modules fully trained without LoRA. `auto` = v4: `duration_predictor` / others: none |
+| Target modules | `auto` | `auto` = per-version default (v1–v3: `wq,wk,wv,wo` / v4: diffusion-attention-only regex, pretrained backbone excluded / v5: upstream `diffusion_attn` preset with `auto` targets). Comma-separated lists and a single `^`-anchored regex are also accepted |
+| modules_to_save | `auto` | Modules fully trained without LoRA. `auto` = v4: `duration_predictor` / v5: upstream defaults / others: none |
 | Save mode | EMA only | `EMA only` (inference) or `EMA + full` (resumable) |
 | Attention backend | `sdpa` | `sdpa` / `flash2` / `sage` / `eager` |
-| EMA / Early Stopping / Resume | — | Continue training from an existing `_full` adapter folder; early stop on validation loss |
+| EMA / Early Stopping / Resume | — | Continue training from an existing `_full` adapter folder; early stop on validation loss (the save contract, EMA and early stopping also apply to v5 bases) |
 
-A ready-made v4 preset is provided at `configs/train_v4_small_lora.yaml`.
+Ready-made presets are provided at `configs/train_v5_small_lora.yaml` (v5) and `configs/train_v4_small_lora.yaml` (v4).
 
 Presets (YAML with a `lora:` section) can be saved to and loaded from `configs/`.
 In the Inference tab, the **LoRA Disabled Modules** field zeroes out selected LoRA weights per module without reloading the model.
@@ -362,18 +462,18 @@ Merges two checkpoints (`.pt` / `.safetensors`) after an architecture compatibil
 | `slerp` | Spherical linear interpolation; falls back to weighted average near zero vectors |
 | `task_arithmetic` | `result = base + λA × (A − base) + λB × (B − base)`. Requires a separate base model |
 
-**Partial merge** — Apply a different method per layer group (`text` / `speaker` / `diffusion_core` / `io`).
+**Partial merge** — Apply a different method per layer group (v1–v4: `text` / `speaker` / `diffusion_core` / `io` / v5: `text_backbone` / `caption` / `style` / `prefix` / `duration` etc., with the v4-compatible names kept). The group table is selected automatically from the generations of the loaded checkpoints.
 **LoRA-style injection** — `result = base + scale × (donor − base)` with selectable target groups.
-Output format: `.safetensors` (recommended) or `.pt`.
+Output format: `.safetensors` (recommended) or `.pt`. v5 checkpoints are written in the v5 format (`config_json` + `text_encoder_config_json`, tokenizer bundled). **Merging checkpoints of different generations (v5 ↔ v1–v4) is rejected with an error.**
 
 ### Tab 7: LoRA Merge (🧬)
 
-- **Standard LoRA Merge** — Merges two LoRA adapters into a new adapter (not baked into the base). Same merge methods as model merge, with per-group partial merge. Output goes to `lora/lora_merged_*/`.
+- **Standard LoRA Merge** — Merges two LoRA adapters into a new adapter (not baked into the base). Same merge methods as model merge, with per-group partial merge. Adapter generations are detected (trainer_state of `_full` folders → adapter-specific keys), cross-generation merges are rejected, and v5 adapters use the v5 group table. Output goes to `lora/lora_merged_*/`.
 - **Bake into Base Model** — Fuses one or two LoRA adapters (each with an independent scale) into a base model checkpoint, with optional post-bake merge between two baked results and partial baking. Output goes to `checkpoints/lora_merged/`.
 
 ### Tab 8: Checkpoint Conversion (🔄)
 
-- **Normal conversion** — Converts a training `.pt` checkpoint to inference-only `.safetensors` (model config embedded in metadata).
+- **Normal conversion** — Converts a training `.pt` checkpoint to inference-only `.safetensors` (model config embedded in metadata). The root `convert_checkpoint_to_safetensors.py` detects the generation: **v5 uses the upstream conversion (including LoRA adapter bake-in and tokenizer bundling)**, **v1–v4 use the legacy implementation (`irodori_tts/legacy_v4/convert_checkpoint_to_safetensors.py`, unchanged behaviour)**.
 
 ```bash
 uv run python convert_checkpoint_to_safetensors.py outputs_train/irodori_tts/checkpoint_final.pt
@@ -392,18 +492,56 @@ Converts an inference-only `.safetensors` checkpoint into a torchao-quantized ch
 | Profile | `core`: transformer blocks only (projectors, AdaLN and duration prediction stay BF16) / `all-linear`: every compatible Linear |
 | INT4 group size | Only used with `int4-weight-only` (32 / 64 / 128 / 256) |
 
-The same operation is available from the CLI (ported from upstream `quantize_checkpoint.py` into `irodori_tts/quantize_checkpoint.py`):
+The same operation is available from the CLI. The root `quantize_checkpoint.py` (upstream v5 version) is the entry point: it detects the generation and routes v1–v4 inputs to the legacy path (`irodori_tts/legacy_v4/quantize_checkpoint.py`). The run output reports the model generation and quantization path.
 
 ```bash
-uv run python -m irodori_tts.quantize_checkpoint checkpoints/model.safetensors --quantization int8-weight-only
+uv run python quantize_checkpoint.py checkpoints/model.safetensors --quantization int8-weight-only
 # Output: model.int8-weight-only.safetensors (use --force to overwrite)
 ```
+
+### Tab 10: Settings (⚙️)
+
+Shows fork build information (version from the version ledger, environment info), manages the GUI theme, input value restore, and the externalized LLM system prompts used by the dataset tools (`gui_setting/`).
 
 ---
 
 ## Training Workflow
 
-### 1. Prepare Manifest
+### v5 training workflow
+
+The full procedure is in [docs/training.md](docs/training.md) and the config keys in [docs/parameters.md](docs/parameters.md) (v5 configs follow the upstream schema).
+
+1. **Prepare the manifest.** `prepare_manifest.py` has no `model_v5` mode, so generate the DACVAE latents (dim32 is shared with v5) and a manifest with `model_v4` mode, then add `voice_captions` / `style_captions` (lists of strings; multiple candidates allowed) to each row. The `speaker_id` written for reference-audio training can be kept as-is.
+
+```json
+{"text": "こんにちは", "latent_path": "my_manifest/latents/00001.pt", "speaker_id": "myorg/my_dataset:speaker_001", "num_frames": 750, "voice_captions": ["落ち着いた低めの声の男性"], "style_captions": ["穏やかに、ゆっくりと"]}
+```
+
+2. **RF training.** Starting from the released v4.1 weights is recommended (the v4.1 → v5 weight mapping is applied automatically):
+
+```bash
+uv run python train.py \
+  --config configs/train_v5_small.yaml \
+  --manifest my_manifest/train_manifest.jsonl \
+  --init-checkpoint checkpoints/Aratako_Irodori-TTS-v4.1-Small/model.safetensors \
+  --output-dir outputs/v5_rf
+```
+
+3. **Duration training → MeanFlow distillation (optional).** `configs/train_v5_small_duration.yaml` (trains a Duration Predictor on top of the frozen RF model) and `configs/train_v5_small_meanflow.yaml` (distills into a few-step model). Chain the stages as described in docs/training.md.
+
+4. **Fine-tuning (three ways, presets bundled).**
+
+| Method | How to run | Output |
+|---|---|---|
+| LoRA | `lora_train.py --base-model <v5 model.safetensors>` (defaults are the upstream `diffusion_attn` preset with `auto` targets; settings in `configs/train_v5_small_lora.yaml`) | An adapter to apply or merge at inference |
+| Speaker Inversion | `train.py --config configs/train_v5_small_speaker_inversion.yaml` | A `.speaker.safetensors` for `--ref-embed` |
+| Full | The RF/Duration stages above | A new checkpoint |
+
+5. **Conversion & quantization.** `convert_checkpoint_to_safetensors.py` / `quantize_checkpoint.py` auto-detect the generation, so v5 training outputs work with the same commands (output in the v5 format, tokenizer bundled, etc.).
+
+### v1–v4 training workflow (legacy path)
+
+#### 1. Prepare Manifest
 
 ```bash
 uv run python prepare_manifest.py \
@@ -417,7 +555,7 @@ uv run python prepare_manifest.py \
   --device cuda
 ```
 
-### 2. Training (Full / LoRA / Speaker Inversion / MeanFlow Distillation)
+#### 2. Training (Full / LoRA / Speaker Inversion / MeanFlow Distillation)
 
 ```bash
 # Full (v3)
@@ -458,7 +596,7 @@ uv run python train.py --config configs/train_v4_large.yaml \
   --manifest my_manifest/train_manifest.jsonl --output-dir outputs_train/irodori_tts_v4_large
 ```
 
-### 3. Checkpoint Conversion (if needed)
+#### 3. Checkpoint Conversion (if needed)
 
 ```bash
 uv run python convert_checkpoint_to_safetensors.py outputs_train/irodori_tts/checkpoint_final.pt
@@ -470,41 +608,45 @@ uv run python convert_checkpoint_to_safetensors.py outputs_train/irodori_tts/che
 
 ```text
 Irodori-TTS/
-├── train.py                              # Full fine-tuning entry point (DDP support)
-├── lora_train.py                         # LoRA fine-tuning entry point
-├── infer.py                              # CLI inference
+├── train.py                              # Full training entry (generation detection → v5 delegates to the upstream pipeline, v1–v4 use the legacy implementation)
+├── lora_train.py                         # LoRA training entry (v1–v5, base generation auto-detected)
+├── infer.py                              # CLI inference (generation auto-detected)
 ├── gradio_app.py                         # Gradio web UI (all features)
-├── mani_gui.py                           # Simple manifest GUI (experimental tool)
-├── prepare_manifest.py                   # Audio → DACVAE latent preprocessing
+├── mani_gui.py                           # Simple manifest GUI (superseded → use the Prepare Manifest tab)
+├── prepare_manifest.py                   # Audio → DACVAE latent preprocessing (model_v1–v4 / voice_design modes)
 ├── dataset_tools.py                      # Slice / Whisper caption / emoji & voice-analysis captions
-├── merge.py                              # Model merge utilities
-├── lora_merge.py                         # LoRA adapter merge / bake-in utilities
-├── convert_checkpoint_to_safetensors.py  # .pt → .safetensors conversion
+├── merge.py                              # Model merge (per-generation group tables, cross-generation rejected)
+├── lora_merge.py                         # LoRA adapter merge / bake-in (adapter generation detected)
+├── convert_checkpoint_to_safetensors.py  # .pt → .safetensors (v5 = upstream version, v1–v4 routed to legacy)
 ├── convert_lora_checkpoint.py            # LoRA _full → _ema conversion
+├── quantize_checkpoint.py                # torchao quantization (v1–v4 inputs routed to the legacy path)
 ├── install.bat                           # Environment setup + sanity checks (Windows)
 ├── start.bat                             # Gradio launcher, opens browser (Windows)
 │
-├── irodori_tts/                          # Core library
-│   ├── model.py                          # TextToLatentRFDiT (pretrained backbone / Duration Predictor)
-│   ├── config.py                         # Model / Train config dataclasses
-│   ├── rf.py                             # Rectified Flow utilities & Euler CFG sampling
-│   ├── codec.py                          # DACVAE codec wrapper
-│   ├── dataset.py                        # Dataset and collator
-│   ├── tokenizer.py                      # Tokenizer wrappers
+├── irodori_tts/                          # Core library (upstream v5 core + fork extensions)
+│   ├── model.py                          # TextToLatentRFDiT (v5: text/caption backbones, prefix, DP)
+│   ├── config.py                         # Model / Train config dataclasses (v5 schema)
+│   ├── encoders.py                       # Pretrained backbones, projectors, latent encoders
+│   ├── duration_predictor.py             # Duration Predictor (tag-aware)
+│   ├── rf.py / meanflow.py / guidance.py # Rectified Flow / MeanFlow distillation, samplers, CFG
 │   ├── inference_runtime.py              # Cached, thread-safe inference runtime
-│   ├── duration.py                       # Duration Predictor support
+│   ├── request.py                        # SamplingRequest (inference requests and validation)
+│   ├── checkpoint.py / initialization.py # Checkpoint formats, downloads, v4.1→v5 weight mapping
+│   ├── dataset.py                        # Dataset/collator reading voice_captions / style_captions
+│   ├── lora.py / speaker_inversion.py    # LoRA presets (diffusion_attn etc.), learned speaker tokens
 │   ├── quantization.py                   # torchao quantized checkpoint parsing / quantization
-│   ├── quantize_checkpoint.py            # inference ckpt → torchao quantization (CLI/GUI, ported)
-│   ├── speaker_inversion.py              # Learned speaker tokens (v4-Small)
-│   ├── attention.py                      # Shared self/context attention kernels (ContextAttentionPlan)
-│   ├── meanflow.py                       # MeanFlow distillation loss, teacher rollout & few-step sampler (v4.1)
-│   ├── watermark.py                      # Watermark utilities
-│   ├── text_normalization.py             # Japanese text normalization
-│   ├── optim.py                          # Muon / AdamW / Lion / AdEMAMix / SGD
-│   └── progress.py                       # Training progress tracker
+│   ├── text_normalization.py             # Text normalization & tag processing
+│   ├── model_version.py                  # Single source of the fork version (FORK_VERSION), generation detection
+│   ├── training/                         # Upstream v5 training pipeline (train.py delegates to entry.py)
+│   ├── legacy_v4/                        # v1–v4 implementation (model, inference, training, conversion, quantization)
+│   └── …                               # attention / codec / optim / watermark etc. follow the upstream layout
 │
-├── configs/                              # Training / LoRA preset YAMLs (model: / train: / lora: sections)
-├── docs/                                 # Feature docs (meanflow.md: MeanFlow distillation training & inference)
+├── configs/                              # Training / LoRA preset YAMLs
+│   ├── train_v5_small{,_duration,_meanflow,_lora,_speaker_inversion}.yaml  # v5 (5 files)
+│   └── train_v1.yaml / train_v3.yaml / train_v4_*.yaml …                   # v1–v4 presets
+├── docs/                                 # Documentation (see the Documentation section)
+├── gui_setting/                          # GUI settings infrastructure (externalized system prompts, environment info, theme, input restore)
+├── tests/                                # Tests (v5 inference/training/LoRA/merge/quantization, dispatch, …)
 ├── checkpoints/                          # Downloaded and trained models (codecs/ tokenizers/ whisper/ caches)
 ├── lora/                                 # LoRA adapter outputs
 ├── speakers/                             # Named speaker profiles
@@ -518,6 +660,8 @@ Irodori-TTS/
 ---
 
 ## Configuration Reference (training YAML)
+
+> **This table applies to the v1–v4 (legacy path) `train.py` / `lora_train.py`.** v5 training (`configs/train_v5_*.yaml`) follows the upstream schema: key lists in [docs/parameters.md](docs/parameters.md), procedures in [docs/training.md](docs/training.md). (For example, the v5 default `max_text_len` is 1024, and the condition dropouts are named `voice_condition_dropout` / `style_condition_dropout` / `tag_dropout`.)
 
 YAML files are organized into `model:` / `train:` sections (LoRA presets use a `lora:` section). `train.py --config` loads them; CLI flags override.
 
@@ -554,6 +698,21 @@ Main `train:` keys (defaults from `TrainConfig`):
 | `wandb_enabled` | `false` | Weights & Biases logging |
 
 The `model:` section accepts `latent_dim`, `use_caption_condition`, `use_duration_predictor`, `text_encoder_type: pretrained`, `text_tokenizer_repo`, `flow_parameterization` (default `rf_velocity`; MeanFlow outputs are marked `meanflow` automatically), etc. When starting from an existing model's `.safetensors`, the embedded config is inherited automatically.
+
+---
+
+## Documentation
+
+| File | Contents |
+|---|---|
+| [docs/architecture.md](docs/architecture.md) | v5 model architecture (same as upstream; figure: `docs/images/architecture.svg`) |
+| [docs/inference.md](docs/inference.md) | v5 inference — how to write tags and captions, guidance control (same as upstream) |
+| [docs/tags.csv](docs/tags.csv) | Frequent v5 inline tags (with tiers; also used by the Gradio completion) |
+| [docs/training.md](docs/training.md) | v5 training guide (upstream text + fork notes) |
+| [docs/parameters.md](docs/parameters.md) | Full v5 configuration reference (upstream text + fork notes) |
+| [docs/meanflow.md](docs/meanflow.md) | MeanFlow distillation in the v4.1 legacy path |
+| [docs/EMOJI_ANNOTATIONS.md](docs/EMOJI_ANNOTATIONS.md) | Emoji style-control list (v1–v4 legacy path) |
+| [docs/version_management.md](docs/version_management.md) | Fork version management ledger |
 
 ---
 

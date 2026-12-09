@@ -1,3 +1,5 @@
+> **適用範囲（フォーク版の注記）**: 絵文字スタイル制御は v1〜v4（レガシー経路）のチェックポイント対象です。v5 のテキスト内制御はインラインタグ（`[...]` と `<whisper>` 等の scoped tags）で行います。v5 のタグ記述は [docs/inference.md](inference.md) と [docs/tags.csv](tags.csv) を参照してください。
+
 In this model, you can control sound effects, speaking styles, and emotional expressions in the audio by inserting the following emojis into your input text. You can also emphasize the effect by using the same emoji multiple times.
 
 While the emoji control is not perfect, mastering it will allow you to synthesize a wide variety of voices, so please give it a try!
