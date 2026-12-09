@@ -1658,25 +1658,95 @@ def _config_from_ui(
     }
 
 
-def _detect_train_generation(config_path) -> str | None:
-    """設定YAML（または生成済みtmp config）の model セクションから学習対象世代を判定する。
+def _read_v5_base_model_config(checkpoint_path: str) -> dict | None:
+    """学習タブの base checkpoint（resume/初期化先）が v5 世代ならその model config を返す。
 
-    train.py 入口のディスパッチと同じ classify_model_version を使い、'v5' のみを
-    意識したコマンド生成（v5上流CLIに無いオプションを渡さない）に使用する。
-    読めない・判定できない場合は None（従来=レガシー扱い）。
+    LoRA タブと同じ軽量読込（safetensors ヘッダの metadata / .pt payload）を再利用する。
+    推論用 safetensors の config_json は model config と推論設定を平坦に混ぜた表記のため、
+    model_config として使う部分は split_export_config で分離する。
+    読めない・v5 でない場合は None（従来=レガシー扱い）。
     """
     try:
-        p = Path(str(config_path))
-        if not p.is_file():
-            return None
-        cfg = _load_yaml_config(str(p))
+        from lora_train import _read_base_version_metadata
+
+        cfg_dict, _state_keys = _read_base_version_metadata(str(checkpoint_path))
     except Exception:
         return None
-    model_section = cfg.get("model") if isinstance(cfg, dict) else None
-    if not isinstance(model_section, dict):
+    if not isinstance(cfg_dict, dict):
         return None
-    info = model_version.classify_model_version(model_section)
-    return info.key if info is not None else None
+    info = model_version.classify_model_version(cfg_dict)
+    if info is None or info.key != "v5":
+        return None
+    try:
+        from irodori_tts.checkpoint import split_export_config
+
+        model_part, _inference_part = split_export_config(cfg_dict)
+    except Exception:
+        return None
+    return model_part
+
+
+def _read_v5_resume_train_state(checkpoint_path: str) -> dict | None:
+    """resume する v5 学習 checkpoint（.pt）に保存された train_config のうち、
+    復元時に一致必須の項目を返す。読めなければ None。
+
+    上流 restore_resume_state は checkpoint に保存された sampling・length_repeat と
+    現在の設定の一致を要求するため、GUI が生成する config にも同じ値を書いておく。
+    dataloader の状態（rank_states）は保存時の worker 構成でないと StatefulDataLoader の
+    load_state_dict が AssertionError になるため、num_workers 等の dataloader 設定も写す。
+    戻り値: {"sampling": dict, "train": dict}（少なくとも片方を含む）。
+    """
+    try:
+        from irodori_tts.checkpoint import load_torch_payload
+
+        payload = load_torch_payload(str(checkpoint_path), mmap=True)
+    except Exception:
+        return None
+    train_config = payload.get("train_config") if isinstance(payload, dict) else None
+    if not isinstance(train_config, dict):
+        return None
+    state = {}
+    if isinstance(train_config.get("sampling"), dict):
+        state["sampling"] = train_config["sampling"]
+    train_state = {}
+    if "length_repeat" in train_config:
+        train_state["length_repeat"] = train_config["length_repeat"]
+    for key in ("num_workers", "dataloader_persistent_workers",
+                "dataloader_prefetch_factor", "dataloader_cuda_prefetch"):
+        if key in train_config:
+            train_state[key] = train_config[key]
+    if train_state:
+        state["train"] = train_state
+    return state or None
+
+
+def _detect_train_generation(config_path, base_checkpoint: str = "") -> str | None:
+    """学習対象世代を判定する。まず設定YAMLの model セクション、次に base checkpoint を見る。
+
+    train.py 入口のディスパッチと同じ classify_model_version を使い、'v5' のみを
+    意識したコマンド生成（v5上流CLIに無いオプションを渡さない）と tmp config 合成に使用する。
+    base checkpoint 側の判定は LoRA タブと同じくメタデータのみ（重みは読まない）。
+    読めない・判定できない場合は None（従来=レガシー扱い）。
+    """
+    file_gen = None
+    try:
+        p = Path(str(config_path))
+        if p.is_file():
+            cfg = _load_yaml_config(str(p))
+            model_section = cfg.get("model") if isinstance(cfg, dict) else None
+            if isinstance(model_section, dict):
+                info = model_version.classify_model_version(model_section)
+                if info is not None:
+                    file_gen = info.key
+    except Exception:
+        pass
+    if file_gen == "v5":
+        return "v5"
+    # base checkpoint が v5 のときは、設定ファイルが古い世代の設定でも v5 学習として扱う
+    # （モデル構成は checkpoint が決める。_start_train の tmp config 合成と同じ方針）。
+    if str(base_checkpoint or "").strip() and _read_v5_base_model_config(str(base_checkpoint).strip()) is not None:
+        return "v5"
+    return file_gen
 
 
 def _build_train_command(
@@ -1687,6 +1757,7 @@ def _build_train_command(
     save_mode,
     num_gpus,
     attention_backend="sdpa",
+    base_checkpoint="",
 ) -> list[str]:
     if int(num_gpus) > 1:
         cmd = [sys.executable, "-m", "torch.distributed.run",
@@ -1697,7 +1768,7 @@ def _build_train_command(
     # v5 は train.py 経由で上流 v5 学習パイプライン（irodori_tts.training.cli）へ委譲される。
     # 上流CLIは --metrics-log-dir / --early-stopping* / --ema-decay / --save-full /
     # --attention-backend を持たないため、v5 ではこれらを渡さない（学習設定はYAML経由）。
-    is_v5 = _detect_train_generation(config_path) == "v5"
+    is_v5 = _detect_train_generation(config_path, base_checkpoint) == "v5"
 
     cmd += [
         "--config", str(config_path),
@@ -1749,6 +1820,11 @@ def _start_train(
     CONFIGS_DIR.mkdir(parents=True, exist_ok=True)
 
     base_cfg = _load_yaml_config(str(config_path)) if Path(config_path).is_file() else {}
+    # base checkpoint（resume/初期化先）が v5 なら、config ファイルの選択に関係なく
+    # v5 学習として扱う。checkpoint の model config がそのままモデル記述になる（LoRA タブと同じ方針）。
+    v5_model_from_ckpt = None
+    if resume_enabled and str(resume_checkpoint).strip():
+        v5_model_from_ckpt = _read_v5_base_model_config(str(resume_checkpoint).strip())
     # 設定ファイルの model セクションが v5 なら、そのまま merge すると UI 既定の
     # model: {text_heads,...}（v4世代の欄）で上書きされ v5 モデル記述が消えて
     # train.py の世代判定が「未判定」になる。v5 は model/sampling セクションを
@@ -1760,12 +1836,33 @@ def _start_train(
         _v5_train_keys = {f.name for f in _dc_fields(_V5TrainConfig)}
         ui_train = {k: v for k, v in cfg_data.get("train", {}).items() if k in _v5_train_keys}
         base_cfg["train"] = {**base_cfg.get("train", {}), **ui_train}
+        is_v5_run = True
+    elif v5_model_from_ckpt is not None:
+        base_cfg["model"] = v5_model_from_ckpt
+        # 選ばれた config ファイルがレガシー世代のときはその train セクションに
+        # v5 に無いキーが含まれるため使わず、v5 キーに限定した UI 値のみを使う。
+        from dataclasses import fields as _dc_fields
+        from irodori_tts.config import TrainConfig as _V5TrainConfig
+        _v5_train_keys = {f.name for f in _dc_fields(_V5TrainConfig)}
+        base_cfg["train"] = {k: v for k, v in cfg_data.get("train", {}).items() if k in _v5_train_keys}
+        is_v5_run = True
     else:
+        is_v5_run = False
         # レガシー: fixed_target_latent_steps は 0 指定がエラーになる（未設定=None）。
         _ftls = cfg_data.get("train", {}).get("fixed_target_latent_steps")
         if _ftls is not None and int(_ftls) <= 0:
             cfg_data["train"]["fixed_target_latent_steps"] = None
         base_cfg.update(cfg_data)
+    # v5 の resume（学習 checkpoint .pt）は、checkpoint に保存された sampling と
+    # length_repeat の一致を上流が要求する（restore_resume_state）。さらに dataloader の
+    # 状態復元は保存時の worker 構成（num_workers 等）と一致しないと StatefulDataLoader が
+    # AssertionError になる。checkpoint 側の値を tmp config に写して再開を成立させる。
+    if is_v5_run and resume_enabled and Path(str(resume_checkpoint).strip()).suffix.lower() == ".pt":
+        _resume_state = _read_v5_resume_train_state(str(resume_checkpoint).strip())
+        if _resume_state is not None:
+            if "sampling" in _resume_state:
+                base_cfg["sampling"] = _resume_state["sampling"]
+            base_cfg.setdefault("train", {}).update(_resume_state.get("train", {}))
     with open(tmp_config, "w", encoding="utf-8") as f:
         yaml.dump(base_cfg, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
 
@@ -1774,6 +1871,7 @@ def _start_train(
         use_early_stopping, es_patience, es_min_delta,
         use_ema, ema_decay, resume_enabled, resume_checkpoint, save_mode, num_gpus,
         attention_backend,
+        base_checkpoint=(str(resume_checkpoint).strip() if resume_enabled else ""),
     )
     cmd = " ".join(cmd_list)
 
@@ -5312,7 +5410,9 @@ def build_ui() -> gr.Blocks:
                                                use_early_stopping, es_patience, es_min_delta,
                                                use_ema, ema_decay,
                                                resume_enabled, resume_checkpoint, save_mode,
-                                               num_gpus, attention_backend)
+                                               num_gpus, attention_backend,
+                                               base_checkpoint=(str(resume_checkpoint).strip()
+                                                                if resume_enabled else ""))
 
                 for comp in [train_manifest, train_output_dir, preset_dropdown,
                               t_early_stopping, t_es_patience, t_es_min_delta,

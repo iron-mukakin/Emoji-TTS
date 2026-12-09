@@ -399,6 +399,155 @@ class GradioTrainV5Tests(unittest.TestCase):
             # 0 は「未設定」扱い（train.py が 0 をエラーにするため None に正規化）
             self.assertIsNone(written["train"]["fixed_target_latent_steps"])
 
+    def _write_v5_base_safetensors(self, tmp: Path) -> Path:
+        """v5 推論 export 形式の小さな safetensors（config_json に推論設定を平坦混合）。"""
+        import json
+
+        import torch
+        from safetensors.torch import save_file
+
+        flat = dict(_V5_MODEL_SECTION)
+        flat.update({"max_text_len": 256, "max_voice_len": 256, "max_style_len": 256,
+                     "ref_max_seconds": 120.0, "sampling": {"full_probability": 0.5}})
+        path = tmp / "model_v5_like.safetensors"
+        save_file({"dummy": torch.zeros(1)}, str(path),
+                  metadata={"config_json": json.dumps(flat)})
+        return path
+
+    def test_read_v5_base_model_config_splits_inference_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_v5_base_safetensors(Path(tmp))
+            model_cfg = self.gradio_app._read_v5_base_model_config(str(path))
+        self.assertIsNotNone(model_cfg)
+        self.assertEqual(model_cfg.get("prefix_dim"), 768)
+        # 推論設定（平坦混合部分）は model config に含めない
+        for k in ("max_text_len", "max_voice_len", "max_style_len", "ref_max_seconds", "sampling"):
+            self.assertNotIn(k, model_cfg)
+
+    def test_build_train_command_v5_from_base_checkpoint(self):
+        # 設定ファイルが無くても base checkpoint が v5 なら v5 形のコマンドになる
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = self._write_v5_base_safetensors(Path(tmp))
+            cmd = self.gradio_app._build_train_command(
+                "m.jsonl", "out", str(Path(tmp) / "absent.yaml"),
+                True, 10, 0.0, True, 0.999,
+                True, str(ckpt), "Fullのみ", 1, "sdpa",
+                base_checkpoint=str(ckpt),
+            )
+        self.assertIn("--init-checkpoint", cmd)  # .safetensors は --resume ではない
+        for flag in ("--metrics-log-dir", "--early-stopping", "--ema-decay",
+                     "--save-full", "--attention-backend"):
+            self.assertNotIn(flag, cmd)
+
+    def test_start_train_v5_from_base_checkpoint_overrides_legacy_config(self):
+        import yaml
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ckpt = self._write_v5_base_safetensors(tmp_path)
+            legacy_cfg = tmp_path / "legacy.yaml"
+            legacy_cfg.write_text("model:\n  text_heads: 8\ntrain:\n  max_latent_steps: 750\n",
+                                  encoding="utf-8")
+            configs_dir = tmp_path / "configs"
+            logs_dir = tmp_path / "logs"
+            ga = self.gradio_app
+            ui_args = _ui_cfg_values("m.jsonl", str(tmp_path / "out"))
+            orig = (ga.CONFIGS_DIR, ga.LOGS_DIR)
+            ga.CONFIGS_DIR, ga.LOGS_DIR = configs_dir, logs_dir
+            try:
+                with unittest.mock.patch.object(ga.subprocess, "Popen", _FakePopen):
+                    _status, cmd_str = ga._start_train(
+                        "m.jsonl", str(tmp_path / "out"), str(legacy_cfg),
+                        False, 10, 0.0, False, 0.999,
+                        True, str(ckpt), "EMAのみ", 1, "sdpa",
+                        *ui_args,
+                    )
+                written = yaml.safe_load((configs_dir / "_train_tmp.yaml").read_text(encoding="utf-8"))
+            finally:
+                ga.CONFIGS_DIR, ga.LOGS_DIR = orig
+            # model は checkpoint の v5 記述（推論設定は分離済み）
+            self.assertEqual(written["model"], _V5_MODEL_SECTION)
+            # レガシー config の train キーは使わず、v5 キーのみで UI 上書き
+            self.assertNotIn("max_latent_steps", written["train"])
+            self.assertEqual(written["train"]["batch_size"], 1)
+            self.assertNotIn("--metrics-log-dir", cmd_str)
+
+    _V5_SAMPLING_STATE = {
+        "max_clip_frames": 1500, "max_prefix_frames": 1500, "min_frames": 25,
+        "full_probability": 0.4, "start_probability": 0.2,
+        "target_max_probability": 0.6, "prefix_max_probability": 0.7,
+    }
+    _V5_LOADER_STATE = {
+        "num_workers": 3, "dataloader_persistent_workers": True,
+        "dataloader_prefetch_factor": 5, "dataloader_cuda_prefetch": False,
+    }
+
+    def _write_v5_train_ckpt_pt(self, tmp: Path) -> Path:
+        """v5 学習 checkpoint（.pt）の最小ペイロード（model_config / train_config）。"""
+        import torch
+
+        path = tmp / "checkpoint_final.pt"
+        torch.save({
+            "model_config": dict(_V5_MODEL_SECTION),
+            "model": {"dummy": torch.zeros(1)},
+            "train_config": {"sampling": dict(self._V5_SAMPLING_STATE),
+                             "length_repeat": None, "batch_size": 1,
+                             **self._V5_LOADER_STATE},
+            "step": 3,
+        }, str(path))
+        return path
+
+    def test_read_v5_resume_train_state_extracts_required_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = self._write_v5_train_ckpt_pt(Path(tmp))
+            state = self.gradio_app._read_v5_resume_train_state(str(ckpt))
+        self.assertIsNotNone(state)
+        self.assertEqual(state["sampling"], self._V5_SAMPLING_STATE)
+        self.assertIsNone(state["train"]["length_repeat"])
+        for key, value in self._V5_LOADER_STATE.items():
+            self.assertEqual(state["train"][key], value)
+        # 一致不要な batch_size は写さない（UI 値のまま）
+        self.assertNotIn("batch_size", state["train"])
+
+    def test_start_train_v5_resume_pt_mirrors_checkpoint_state(self):
+        import yaml
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ckpt = self._write_v5_train_ckpt_pt(tmp_path)
+            v5_cfg = tmp_path / "v5.yaml"
+            v5_cfg.write_text(yaml.safe_dump({
+                "model": dict(_V5_MODEL_SECTION),
+                "train": {"batch_size": 1},
+                "sampling": {"full_probability": 0.5},
+            }), encoding="utf-8")
+            configs_dir = tmp_path / "configs"
+            logs_dir = tmp_path / "logs"
+            ga = self.gradio_app
+            ui_args = _ui_cfg_values("m.jsonl", str(tmp_path / "out"))
+            orig = (ga.CONFIGS_DIR, ga.LOGS_DIR)
+            ga.CONFIGS_DIR, ga.LOGS_DIR = configs_dir, logs_dir
+            try:
+                with unittest.mock.patch.object(ga.subprocess, "Popen", _FakePopen):
+                    _status, cmd_str = ga._start_train(
+                        "m.jsonl", str(tmp_path / "out"), str(v5_cfg),
+                        False, 10, 0.0, False, 0.999,
+                        True, str(ckpt), "EMAのみ", 1, "sdpa",
+                        *ui_args,
+                    )
+                written = yaml.safe_load((configs_dir / "_train_tmp.yaml").read_text(encoding="utf-8"))
+            finally:
+                ga.CONFIGS_DIR, ga.LOGS_DIR = orig
+            # 上流 restore_resume_state は checkpoint の sampling/length_repeat との一致を
+            # 要求するため、tmp config は checkpoint 側の値でミラーされている必要がある
+            self.assertEqual(written["sampling"], self._V5_SAMPLING_STATE)
+            self.assertIsNone(written["train"]["length_repeat"])
+            # dataloader 状態の復元は保存時の worker 構成が必須（StatefulDataLoader）。
+            # UI 値（num_workers=0）より checkpoint 値が優先されなければならない。
+            for key, value in self._V5_LOADER_STATE.items():
+                self.assertEqual(written["train"][key], value)
+            self.assertIn("--resume", cmd_str)
+
 
 if __name__ == "__main__":
     unittest.main()
