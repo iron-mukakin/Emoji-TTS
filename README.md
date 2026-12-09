@@ -43,7 +43,7 @@ Training and inference code for **Irodori-TTS**, a Flow Matching-based Text-to-S
 - **Watermarking** — SilentCipher (v5 / dim32 models) / DACVAE (dim128), toggleable in UI and CLI where supported
 - **LoRA Fine-tuning (v1–v5)** — `peft`-based adapters with resume, EMA, Early Stopping, per-module disable, adapter merge/bake-in (v5 bases supported; defaults are the upstream `diffusion_attn` preset with `auto` targets)
 - **Full Fine-tuning** — Multi-GPU DDP, Muon/AdamW/Lion/AdEMAMix/SGD, WSD/Cosine schedulers, gradient checkpointing (with `store_every` partial activation retention), TensorBoard & metrics logging (legacy path; v5 trains through the upstream pipeline)
-- **Dataset Tools** — Silero VAD slicing, Whisper captioning, LLM-based emoji annotation, and VoiceDesign "voice analysis caption" generation
+- **Dataset Tools** — Silero VAD slicing, Whisper captioning, LLM-based emoji annotation, VoiceDesign "voice analysis caption" generation, and v5 voice/style caption (JP/EN multi-candidate) + text-column inline tag generation
 - **Model Merging** — Weighted Average, SLERP, Task Arithmetic, per-group partial merge, LoRA-style difference injection (v1–v5; cross-generation merges are rejected)
 - **Gradio Web UI / Dark Mode** — all features accessible from a single GUI
 
@@ -327,7 +327,39 @@ The v5 control guide (tags, captions, guidance) is [docs/inference.md](docs/infe
 - **CFG settings** — Guidance mode, text/speaker CFG, timestep range, KV cache, score rescaling, speaker KV scale.
 - Generated audio is saved under `outputs_gradio/`.
 
-### Tab 2: Prepare Manifest (📂)
+### Tab 2: Dataset Creation (🎙️)
+
+**Slice** — Splits long audio into segments using Silero VAD.
+
+| Parameter | Description |
+|---|---|
+| Min / Max duration (sec) | Acceptable segment length range |
+| VAD threshold | Speech detection sensitivity (0.5 recommended) |
+| Min silence duration (ms) | Minimum silence length to trigger a split |
+| Speech pad (ms) | Padding added before/after each segment |
+| Target sample rate | Optional resampling |
+| Recursive | Search subdirectories |
+
+**Caption** — Transcribes segments with Whisper and outputs a manifest.
+
+| Parameter | Description |
+|---|---|
+| Whisper model | `tiny` / `base` / `small` / `medium` / `large-v3` |
+| Language | Language code (e.g. `ja`) or auto-detect |
+| Model version | v1–v5. Decides output CSV column layout (v4 = speaker+caption columns, v5 = speaker+voice_captions/style_captions columns) |
+| Output format | `CSV` or `JSONL` |
+
+**Pipeline** — Runs slice → caption in sequence.
+
+**Emoji Caption** — Extracts acoustic features (pitch, energy, speech rate, MFCC delta, ZCR) per segment and calls an LLM API to annotate text with Irodori-TTS compatible emotion emojis. Supported APIs: `lm_studio` / `groq` / `openai` / `together`.
+
+**Voice Analysis Caption (VoiceDesign)** — In VoiceDesign mode, a second LLM pass generates a voice-quality caption (`caption` column) from acoustic features only (no spoken content).
+
+**v5 tag captions** — With model version = v5, an inline-tag caption panel replaces the emoji-caption UI. The LLM generates the `voice_captions` (what the voice sounds like) and `style_captions` (how it is spoken) columns from the transcript text and acoustic features, producing 2–4 Japanese and English caption candidates per column (multiple candidates are stored in a CSV cell as a JSON array; a single candidate is stored as plain text. Importable via the Prepare Manifest tab's `--voice-caption-column` / `--style-caption-column`). It also proposes inline tags for the text column (`[free-form tags]` and `<whisper>`-style scoped tags), accepted only when removing the tags reproduces the original transcript exactly (otherwise the original text is kept; unknown or unbalanced scoped tags are rejected). The system prompt comes from `gui_setting/system_prompt_tag.txt` (overridable in the ⚙️ Settings tab, JSON output contract). The resulting CSV feeds the Prepare Manifest tab's `model_v5` mode directly.
+
+> Emoji Caption requires CSV output and runs automatically after the main captioning job.
+
+### Tab 3: Prepare Manifest (📂)
 
 Converts audio data to DACVAE latents and produces a JSONL training manifest.
 
@@ -362,7 +394,7 @@ Output manifest format:
 {"text": "こんにちは", "latent_path": "my_manifest/latents/00001.pt", "speaker_id": "myorg/my_dataset:speaker_001", "num_frames": 750}
 ```
 
-### Tab 3: Training (🏋️)
+### Tab 4: Training (🏋️)
 
 Full fine-tuning with optional Multi-GPU DDP. `train.py` detects the model generation from `--config`: **v5 configs are delegated to the upstream training pipeline (`irodori_tts/training/`)**, while v1–v4 train with the legacy implementation. When a v5 config is selected, the EMA, validation, Early Stopping and metrics-logging rows below are unavailable (the v5 pipeline has no such options; see [docs/training.md](docs/training.md) for the v5 workflow).
 
@@ -402,7 +434,7 @@ uv run torchrun --nproc_per_node 4 train.py \
   --device cuda
 ```
 
-### Tab 4: LoRA Training (🚀)
+### Tab 5: LoRA Training (🚀)
 
 Trains a LoRA adapter on top of a frozen base model (`peft` bundled).
 
@@ -422,38 +454,6 @@ Ready-made presets are provided at `configs/train_v5_small_lora.yaml` (v5) and `
 
 Presets (YAML with a `lora:` section) can be saved to and loaded from `configs/`.
 In the Inference tab, the **LoRA Disabled Modules** field zeroes out selected LoRA weights per module without reloading the model.
-
-### Tab 5: Dataset Creation (🎙️)
-
-**Slice** — Splits long audio into segments using Silero VAD.
-
-| Parameter | Description |
-|---|---|
-| Min / Max duration (sec) | Acceptable segment length range |
-| VAD threshold | Speech detection sensitivity (0.5 recommended) |
-| Min silence duration (ms) | Minimum silence length to trigger a split |
-| Speech pad (ms) | Padding added before/after each segment |
-| Target sample rate | Optional resampling |
-| Recursive | Search subdirectories |
-
-**Caption** — Transcribes segments with Whisper and outputs a manifest.
-
-| Parameter | Description |
-|---|---|
-| Whisper model | `tiny` / `base` / `small` / `medium` / `large-v3` |
-| Language | Language code (e.g. `ja`) or auto-detect |
-| Model version | v1–v5. Decides output CSV column layout (v4 = speaker+caption columns, v5 = speaker+voice_captions/style_captions columns) |
-| Output format | `CSV` or `JSONL` |
-
-**Pipeline** — Runs slice → caption in sequence.
-
-**Emoji Caption** — Extracts acoustic features (pitch, energy, speech rate, MFCC delta, ZCR) per segment and calls an LLM API to annotate text with Irodori-TTS compatible emotion emojis. Supported APIs: `lm_studio` / `groq` / `openai` / `together`.
-
-**Voice Analysis Caption (VoiceDesign)** — In VoiceDesign mode, a second LLM pass generates a voice-quality caption (`caption` column) from acoustic features only (no spoken content).
-
-**v5 voice/style captions** — With model version = v5, an LLM pass generates the `voice_captions` (what the voice sounds like) and `style_captions` (how it is spoken) columns from acoustic features only. The text column (emoji captions) is left unchanged. The system prompt comes from `gui_setting/system_prompt_tag.txt` (overridable in the ⚙️ Settings tab). The resulting CSV feeds the Prepare Manifest tab's `model_v5` mode directly.
-
-> Emoji Caption requires CSV output and runs automatically after the main captioning job.
 
 ### Tab 6: Model Merge (🔀)
 

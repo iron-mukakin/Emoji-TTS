@@ -43,7 +43,7 @@ English → [README.md](README.md)
 - **ウォーターマーク** — v5/v2以降は SilentCipher、v1（dim128）は DACVAE 埋め込み。UI/CLIでON・OFF
 - **LoRA差分学習（v1〜v5）** — `peft` 使用。Resume・EMA・Early Stopping・モジュール単位無効化・LoRA同士のマージ/焼き込み（v5 base にも対応、既定は上流プリセット `diffusion_attn` / 対象 `auto`）
 - **フルファインチューニング** — Multi-GPU DDP、Muon/AdamW/Lion/AdEMAMix/SGD、WSD/Cosine、勾配チェックポイント（`store_every` による活性化部分保持対応）、TensorBoard・メトリクスログ（レガシー経路。v5 は上流学習パイプラインで学習）
-- **データセットツール** — Silero VADスライス、Whisperキャプション、LLM APIによる絵文字注釈、VoiceDesign用「音声分析キャプション」生成
+- **データセットツール** — Silero VADスライス、Whisperキャプション、LLM APIによる絵文字注釈、VoiceDesign用「音声分析キャプション」生成、v5向け voice/style caption（日英複数候補）+ text列インラインタグ生成
 - **モデルマージ** — Weighted Average・SLERP・Task Arithmetic・層グループ別部分マージ・LoRA的差分注入（v1〜v5 対応、世代違いマージは明示拒否）
 - **Gradio Web UI / ダークモード** — 全機能をブラウザから操作可能
 
@@ -327,7 +327,39 @@ v5 のガイダンス調整・キャプションやタグの書き方の解説�
 - **CFG設定** — ガイダンスモード、テキスト/話者CFG、タイムステップ範囲、KVキャッシュ、スコア再スケーリング、話者KVスケール。
 - 生成音声は `outputs_gradio/` に保存されます。
 
-### タブ2: Prepare Manifest（📂）
+### タブ2: Dataset作成（🎙️）
+
+**スライス** — Silero VADで長い音声をセグメント分割。
+
+| パラメータ | 説明 |
+|---|---|
+| 最小/最大長（秒） | 許容セグメント長 |
+| VAD threshold | 音声検出感度（0.5推奨） |
+| 最小無音長（ms） | 分割のトリガーとなる無音長 |
+| Speech pad（ms） | 前後の余白 |
+| 対象サンプルレート | 任意のリサンプリング |
+| 再帰的 | サブディレクトリ探索 |
+
+**キャプション** — Whisperで文字起こししマニフェストを出力。
+
+| パラメータ | 説明 |
+|---|---|
+| Whisperモデル | `tiny` / `base` / `small` / `medium` / `large-v3` |
+| 言語 | 言語コード（例 `ja`）または自動判定 |
+| 対象モデルバージョン | v1〜v5。出力CSVの列仕様を決める（v4=speaker+caption列、v5=speaker+voice_captions/style_captions列） |
+| 出力形式 | `CSV` / `JSONL` |
+
+**パイプライン** — スライス → キャプションを連続実行。
+
+**絵文字キャプション** — 各音声から音響特徴量（ピッチ、エネルギー、話速、MFCC差分、ZCR）を抽出し、LLM APIでIrodori-TTS互換の感情絵文字注釈を付与します。対応API: `lm_studio` / `groq` / `openai` / `together`。
+
+**音声分析キャプション（VoiceDesign）** — VoiceDesignモード選択時、LLMへ2回目の呼び出しを行い、音響特徴のみからなる声質記述キャプション（`caption`列）を自動生成します。読み上げ内容は含みません。
+
+**v5タグcaption生成** — 対象モデルバージョン=v5 のとき、絵文字captionの代わりに「インラインタグcaption」パネルが表示されます。文字起こしテキストと音響特徴量を根拠にLLMで `voice_captions`（どんな声か）・`style_captions`（どんな話し方か）列を自動生成し、各列に日英2〜4候補のキャプションを作ります（複数候補はCSVセルにJSON配列、単一候補は平文でそのまま保存。Prepare Manifest の `--voice-caption-column` / `--style-caption-column` で取り込めます）。併せて text列へのインラインタグ（`[自由記述タグ]`・`<whisper>` 系 scoped tags）挿入提案も行い、「タグを除去すると元の文字起こしと一致する」場合のみ採用します（不一致・未知タグは原文維持）。システムプロンプトは `gui_setting/system_prompt_tag.txt`（⚙️設定タブで差し替え可、JSON出力形式）。生成したCSVは Prepare Manifest タブのモード=`model_v5` でそのままv5学習用マニフェストになります。
+
+> 絵文字キャプションはCSV出力形式が必須で、本体キャプション処理の後に自動実行されます。
+
+### タブ3: Prepare Manifest（📂）
 
 音声データをDACVAE潜在へ変換し、学習用JSONLマニフェストを生成します。
 
@@ -362,7 +394,7 @@ uv run python prepare_manifest.py \
 {"text": "こんにちは", "latent_path": "my_manifest/latents/00001.pt", "speaker_id": "myorg/my_dataset:speaker_001", "num_frames": 750}
 ```
 
-### タブ3: 学習（🏋️）
+### タブ4: 学習（🏋️）
 
 フルファインチューニング（Multi-GPU DDP対応）。`train.py` は `--config` の内容からモデル世代を判定し、**v5 は上流の学習パイプライン（`irodori_tts/training/`）へ委譲**、v1〜v4 はレガシー実装で学習します。v5 を選択した場合、下表の EMA・検証・Early Stopping・メトリクスログなどの項目は利用できません（v5 パイプラインに対応オプションが無いため。v5 学習の手順は [docs/training.md](docs/training.md)）。
 
@@ -402,7 +434,7 @@ uv run torchrun --nproc_per_node 4 train.py \
   --device cuda
 ```
 
-### タブ4: LoRA学習（🚀）
+### タブ5: LoRA学習（🚀）
 
 凍結したベースモデル上にLoRAアダプタを学習します（`peft` 同梱）。
 
@@ -422,38 +454,6 @@ v5系向けプリセット `configs/train_v5_small_lora.yaml`、v4系向けプ�
 
 プリセット（`lora:` セクション付きYAML）は `configs/` に保存・読込可能です。
 推論タブでは「LoRA無効化モジュール」欄でモジュール名（カンマ区切り）を指定すると、モデル再読込なしで選択したLoRA重みをゼロ化できます。
-
-### タブ5: Dataset作成（🎙️）
-
-**スライス** — Silero VADで長い音声をセグメント分割。
-
-| パラメータ | 説明 |
-|---|---|
-| 最小/最大長（秒） | 許容セグメント長 |
-| VAD threshold | 音声検出感度（0.5推奨） |
-| 最小無音長（ms） | 分割のトリガーとなる無音長 |
-| Speech pad（ms） | 前後の余白 |
-| 対象サンプルレート | 任意のリサンプリング |
-| 再帰的 | サブディレクトリ探索 |
-
-**キャプション** — Whisperで文字起こししマニフェストを出力。
-
-| パラメータ | 説明 |
-|---|---|
-| Whisperモデル | `tiny` / `base` / `small` / `medium` / `large-v3` |
-| 言語 | 言語コード（例 `ja`）または自動判定 |
-| 対象モデルバージョン | v1〜v5。出力CSVの列仕様を決める（v4=speaker+caption列、v5=speaker+voice_captions/style_captions列） |
-| 出力形式 | `CSV` / `JSONL` |
-
-**パイプライン** — スライス → キャプションを連続実行。
-
-**絵文字キャプション** — 各音声から音響特徴量（ピッチ、エネルギー、話速、MFCC差分、ZCR）を抽出し、LLM APIでIrodori-TTS互換の感情絵文字注釈を付与します。対応API: `lm_studio` / `groq` / `openai` / `together`。
-
-**音声分析キャプション（VoiceDesign）** — VoiceDesignモード選択時、LLMへ2回目の呼び出しを行い、音響特徴のみからなる声質記述キャプション（`caption`列）を自動生成します。読み上げ内容は含みません。
-
-**v5音声スタイルcaption** — 対象モデルバージョン=v5 のとき、LLMで音響特徴のみから `voice_captions`（どんな声か）と `style_captions`（どんな話し方か）列を自動生成します。text列（絵文字caption）は変更しません。システムプロンプトは `gui_setting/system_prompt_tag.txt`（⚙️設定タブで差し替え可）。生成したCSVは Prepare Manifest タブのモード=`model_v5` でそのままv5学習用マニフェストになります。
-
-> 絵文字キャプションはCSV出力形式が必須で、本体キャプション処理の後に自動実行されます。
 
 ### タブ6: モデルマージ（🔀）
 

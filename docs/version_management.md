@@ -2,7 +2,7 @@
 
 この文書はフォーク独自のリポジトリ管理用で、上流 Irodori-TTS の版数とは別系統です。
 
-- **現在のフォーク版: v2.51**（2026-12-09、v5対応 7/7 込み）
+- **現在のフォーク版: v2.53**（2026-12-09、v5対応 7/7 拡張込み）
 - 版数の単一定義源: `irodori_tts/model_version.py` の `FORK_VERSION`
 - 表示箇所: Gradio ヘッダー・⚙️設定タブの環境情報、`infer.py` / `train.py` / `lora_train.py` / `prepare_manifest.py` / GUI 起動時のコンソール表記
 
@@ -74,7 +74,8 @@ v5 は上流由来の `irodori_tts/` コア、v1〜v4 は `irodori_tts/legacy_v4
 | **2.40** | 作業ツリー（v5対応 5/6） | 2026-12-09 | v5対応(5/6): ルート quantize_checkpoint.py を上流 v5 版として追加（torchao 量子化。世代判定し v1〜v4 入力は irodori_tts/legacy_v4/quantize_checkpoint.py の旧経路へ振り分け、旧CLIも維持）。Gradio 量子化タブはディスパッチ入口へ接続し、実行結果にモデル世代と量子化経路を表示。スピーカー登録 _run_create_speaker は選択チェックポイントの世代に対応するランタイムキャッシュ（v5/legacy_v4 は独立）を参照するよう修正、ModelConfig からの世代判定に prefix_dim を反映（v5 ラベル表示）。Speaker Inversion は形式共通のため説明表示を v4系・v5 対応へ更新（推論側の ref_embed 接続は 1/6 済み）。テスト: tests/test_quantize_v5.py 追加（世代判定・legacy 委譲・tiny v5 の実量子化→推論読み込み往復） | 追随 | +0.05 |
 | **2.45** | 作業ツリー（v5対応 6/6） | 2026-12-09 | v5対応(6/6): README.md / README_ja.md を v5 実装状況へ全面更新（v5 機能一覧・モデル対応表に v5-Small 行・v5 アーキテクチャ節・推論パラメータの共通/v5固有/レガシー固有分離・v5 推論・学習例（マニフェスト追補手順）・Gradio タブ記述の現状化・プロジェクト構成の現状化・ドキュメント索引）。上流 docs/parameters.md・docs/training.md を同梱し冒頭にフォーク版注記（prepare_manifest に model_v5 モード無し・train.py 世代ディスパッチ・EMA 等はレガシー経路専用）。docs/EMOJI_ANNOTATIONS.md に適用範囲注記（v1〜v4 専用・v5 はインラインタグ）。開発用ファイル の one-shot ヘルパ 6件を整理削除 | 追随（仕上げ） | +0.05 |
 | **2.51** | 作業ツリー（v5対応 7/7） | 2026-12-09 | v5対応(7/7): データセットツールの v5 caption 対応。dataset_tools.py: マニフェスト列仕様に v5（speaker+voice_captions/style_captions）追加とガードレール、emoji_caption の --tag-caption/--tag-prompt-file（音響特徴のみから voice/style caption を生成する音声分析工程。text 列は不変、失败時は既存値維持）、tkinter GUI に対象モデルバージョン・caption生成チェック。gui_setting/system_prompt_tag.txt 新規（VOICE:/STYLE: 2行出力・音響特徴根拠のルール）と gui_setting/README 更新。prepare_manifest.py: --mode model_v5（v5 コア irodori_tts.codec.DACVAECodec。未指定は従来経路不変）、--voice-caption-column/--style-caption-column（セル値は  plaintext=単一caption / JSON配列=複数 / 空=caption無し、不正行は skip）。Gradio: Dataset作成タブのバージョン選択に v5（列連動・caption工程自動有効化・CSV限定チェック）、Prepare Manifest タブに model_v5 モード（標準列名または「voice列,style列」指定・列事前検証）、⚙️設定タブに tag プロンプトファイル。docs/training.md・docs/parameters.md・両 README の model_v5 記述を現状化。テスト: tests/test_dataset_v5.py・tests/test_gradio_v5_wiring.py（計38件・オフライン） | 新機能 | +0.06 |
+| **2.53** | 作業ツリー（v5対応 7/7 拡張） | 2026-12-09 | v5データセット生成の拡張（docs/v5 アノテーション仕様書.txt 準拠）。dataset_tools.py: タグcaption応答を JSON 契約（transcript/voice_captions/style_captions/warnings/needs_review）で解析（Markdown フェンス・前後散文許容、旧 VOICE:/STYLE: 2行形式はフォールバック）、voice/style は日英2〜4候補を保持（重複除去・上限4件・1件200字）、CSVセルは 空=無し/平文=単一/JSON配列=複数 で prepare_manifest と往復、text 列へインラインタグ挿入提案（_validated_tagged_text ガード: タグ除去で原文復元・scoped tags は公式7種のみ対応で採用、否则原文維持）。gui_setting/system_prompt_tag.txt を仕様書準拠へ刷新（音響特徴量根拠・禁止推測・日英複数候補・JSON出力）。Gradio: タブ順を 推論→Dataset作成→Prepare Manifest→…へ変更、v5 選択時に絵文字caption UI を隠し「インラインタグcaption」パネル（tc_*）を表示する版数連動を _ds_version_ui_updates として抽出。両 README のタブ節をUI順へ並替・番号修正・v5 tag caption 記述更新、gui_setting/README 更新。環境修正: tests/test_training_v5_e2e.py の subprocess 読取を UTF-8 明示（PYTHONUTF8 強制に対し親が cp932 復号で失敗）、convert_lora_checkpoint.py の sys.stdout 書換を import 副作用から main() 内へ移動（テストプロセスの stdout 閉鎖事故防止）。テスト: test_dataset_v5.py / test_gradio_v5_wiring.py 拡張（計59件）、全体 119 passed | 微調整（拡張） | +0.02 |
 
 ## 予定（次の増分）
 
-（なし。v5対応 1/6〜7/7 は完了。予定は作業内容に応じて台帳で再調整する。ルールは上記の表に従う。）
+（なし。v5対応 1/6〜7/7 とその拡張は完了。予定は作業内容に応じて台帳で再調整する。ルールは上記の表に従う。）

@@ -5,6 +5,7 @@ captionセル値解析を、LLM・Whisper・ネットワーク無しで検証す
 """
 
 import csv
+import json
 import math
 import tempfile
 import unittest
@@ -98,10 +99,133 @@ class ParseTagCaptionsTests(unittest.TestCase):
     def test_call_llm_tags_without_features_returns_empty(self):
         logs = []
         result = dataset_tools._call_llm_tags(
-            {}, api_provider="lm_studio", log_fn=logs.append
+            "テキスト", {}, api_provider="lm_studio", log_fn=logs.append
         )
-        self.assertEqual(result, ("", ""))
+        self.assertEqual(result, ([], [], None))
         self.assertTrue(any("TAG CAP SKIP" in m for m in logs))
+
+
+class ParseTagAnnotationJsonTests(unittest.TestCase):
+    """新様式（JSON）のタグcaption応答解析。"""
+
+    VALID = (
+        '{"transcript": "[sigh]こんにちは", '
+        '"voice_captions": ["落ち着いた低めの声", "A calm, low voice"], '
+        '"style_captions": ["ゆっくり話す"], '
+        '"warnings": ["息遣いの区間は推定"], "needs_review": true}'
+    )
+
+    def test_valid_json_parsed(self):
+        parsed = dataset_tools._parse_tag_annotation_json(self.VALID, log_fn=lambda *_: None)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["voice"], ["落ち着いた低めの声", "A calm, low voice"])
+        self.assertEqual(parsed["style"], ["ゆっくり話す"])
+        self.assertEqual(parsed["transcript"], "[sigh]こんにちは")
+
+    def test_markdown_fence_stripped(self):
+        raw = "```json\n" + self.VALID + "\n```"
+        parsed = dataset_tools._parse_tag_annotation_json(raw, log_fn=lambda *_: None)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["voice"][0], "落ち着いた低めの声")
+
+    def test_prose_around_json_tolerated(self):
+        raw = "はい、解析結果です。\n" + self.VALID + "\n以上です。"
+        parsed = dataset_tools._parse_tag_annotation_json(raw, log_fn=lambda *_: None)
+        self.assertIsNotNone(parsed)
+
+    def test_invalid_or_non_json_returns_none(self):
+        for raw in ("", "VOICE: 低め\nSTYLE: ゆっくり", '{"broken": ', "{}}"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(
+                    dataset_tools._parse_tag_annotation_json(raw, log_fn=lambda *_: None)
+                )
+
+    def test_missing_transcript_is_none_but_captions_kept(self):
+        raw = '{"voice_captions": ["低めの声"], "style_captions": ["ゆっくり"]}'
+        parsed = dataset_tools._parse_tag_annotation_json(raw, log_fn=lambda *_: None)
+        self.assertIsNotNone(parsed)
+        self.assertIsNone(parsed["transcript"])
+        self.assertEqual(parsed["voice"], ["低めの声"])
+
+    def test_captions_deduped_count_capped_and_length_clamped(self):
+        many = [f"caption{i}" for i in range(6)] + ["caption0"]
+        raw = json.dumps(
+            {"voice_captions": many,
+             "style_captions": ["あ" * (dataset_tools._TAG_MAX_LEN + 50),
+                                 "あ" * (dataset_tools._TAG_MAX_LEN + 50)]}
+        )
+        parsed = dataset_tools._parse_tag_annotation_json(raw, log_fn=lambda *_: None)
+        self.assertEqual(len(parsed["voice"]), dataset_tools._TAG_MAX_COUNT)
+        self.assertEqual(len(parsed["style"]), 1)  # 重複除去
+        self.assertEqual(len(parsed["style"][0]), dataset_tools._TAG_MAX_LEN)
+
+    def test_warnings_logged(self):
+        logs = []
+        dataset_tools._parse_tag_annotation_json(self.VALID, log_fn=logs.append)
+        self.assertTrue(any("LLM warning" in m for m in logs))
+        self.assertTrue(any("needs_review" in m for m in logs))
+
+
+class SerializeCaptionCellTests(unittest.TestCase):
+    def test_zero_empty_one_plain_multi_json(self):
+        self.assertEqual(dataset_tools._serialize_caption_cell([]), "")
+        self.assertEqual(dataset_tools._serialize_caption_cell(["ひとつ"]), "ひとつ")
+        cell = dataset_tools._serialize_caption_cell(["a", "b"])
+        self.assertEqual(prepare_manifest._parse_caption_list(cell), ["a", "b"])
+
+    def test_roundtrip_multi_candidates(self):
+        caps = ["落ち着いた声", "A calm voice", "低めでやや息じり"]
+        cell = dataset_tools._serialize_caption_cell(caps)
+        self.assertEqual(prepare_manifest._parse_caption_list(cell), caps)
+
+
+class ValidatedTaggedTextTests(unittest.TestCase):
+    """text列のインラインタグ挿入ガード（原文の完全性保護）。"""
+
+    def test_same_as_original_keeps_original(self):
+        self.assertEqual(dataset_tools._validated_tagged_text("そのまま", "そのまま"), "そのまま")
+        self.assertEqual(dataset_tools._validated_tagged_text("そのまま", None), "そのまま")
+
+    def test_free_tag_insertion_accepted(self):
+        tagged = "[sigh]そのままの本文"
+        self.assertEqual(
+            dataset_tools._validated_tagged_text("そのままの本文", tagged, log_fn=lambda *_: None),
+            tagged,
+        )
+
+    def test_scope_tags_accepted(self):
+        tagged = "<whisper>そのまま</whisper>の<emphasis>本文</emphasis>"
+        self.assertEqual(
+            dataset_tools._validated_tagged_text("そのままの本文", tagged, log_fn=lambda *_: None),
+            tagged,
+        )
+
+    def test_rewritten_body_rejected(self):
+        logs = []
+        original = "そのままの本文"
+        self.assertEqual(
+            dataset_tools._validated_tagged_text(original, "書き換えられた本文", log_fn=logs.append),
+            original,
+        )
+        self.assertTrue(any("TAG GUARD" in m for m in logs))
+
+    def test_unknown_or_unbalanced_scope_rejected(self):
+        logs = []
+        original = "そのまま"
+        for tagged in ("<shout>そのまま</shout>", "<whisper>そのまま", "<whisper>そのまま</soft>"):
+            with self.subTest(tagged=tagged):
+                self.assertEqual(
+                    dataset_tools._validated_tagged_text(original, tagged, log_fn=logs.append),
+                    original,
+                )
+        self.assertTrue(all("TAG GUARD" in m for m in logs))
+
+    def test_whitespace_only_difference_accepted(self):
+        tagged = "[sigh] そのまま の 本文"
+        self.assertEqual(
+            dataset_tools._validated_tagged_text("そのまま の 本文", tagged, log_fn=lambda *_: None),
+            tagged,
+        )
 
 
 class ParseCaptionListTests(unittest.TestCase):
@@ -176,7 +300,7 @@ class WriteCsvPairColumnsTests(unittest.TestCase):
 
 
 class EmojiCaptionV5Tests(unittest.TestCase):
-    """emoji_caption の v5 経路（text列は不変・voice/style列のみ生成）。"""
+    """emoji_caption の v5 経路（voice/style列生成・text列はタグガード通過時のみ更新）。"""
 
     FEATURES = {
         "pitch_mean_hz": 120.0,
@@ -205,8 +329,8 @@ class EmojiCaptionV5Tests(unittest.TestCase):
     def _run(self, csv_path, wav_dir, tags_result, **kwargs):
         calls = []
 
-        def fake_tags(features, **kwargs_):
-            calls.append((features, kwargs_))
+        def fake_tags(text, features, **kwargs_):
+            calls.append((text, features, kwargs_))
             return tags_result
 
         def no_emoji(*args, **kwargs_):
@@ -231,21 +355,52 @@ class EmojiCaptionV5Tests(unittest.TestCase):
                 {"file_name": "a.wav", "text": "そのままのtext", "speaker": "SPK"},
             ])
             results, calls = self._run(
-                csv_path, wav_dir, ("落ち着いた低めの声", "穏やかに話す"),
+                csv_path, wav_dir,
+                (["落ち着いた低めの声", "A calm, low voice"], ["穏やかに話す"], None),
                 tag_caption=True,
             )
             written = self._read_csv(csv_path)
         self.assertEqual(len(results), 1)
-        # LLMには音響特徴量のみ（textは渡さない）
-        features, kwargs = calls[0]
+        # LLMには文字起こしテキストと音響特徴量を渡す（タグ付けの根拠にtextを使う）
+        text_arg, features, kwargs = calls[0]
+        self.assertEqual(text_arg, "そのままのtext")
         self.assertEqual(features, self.FEATURES)
         self.assertIsInstance(kwargs["system_prompt"], str)
         self.assertTrue(kwargs["system_prompt"])
-        # CSV: text不変・pair列生成・speaker維持
+        # CSV: text不変（tagged_text無し）・pair列生成（複数候補はJSON配列）・speaker維持
         self.assertEqual(written[0]["text"], "そのままのtext")
-        self.assertEqual(written[0]["voice_captions"], "落ち着いた低めの声")
+        self.assertEqual(
+            json.loads(written[0]["voice_captions"]),
+            ["落ち着いた低めの声", "A calm, low voice"],
+        )
         self.assertEqual(written[0]["style_captions"], "穏やかに話す")
         self.assertEqual(written[0]["speaker"], "SPK")
+
+    def test_v5_tagged_text_inserted_when_guard_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path, wav_dir = self._make_dataset(tmp, [
+                {"file_name": "a.wav", "text": "そのままの本文", "speaker": "SPK"},
+            ])
+            self._run(
+                csv_path, wav_dir,
+                (["低めの声"], ["ゆっくり"], "[sigh]そのままの本文"),
+                tag_caption=True,
+            )
+            written = self._read_csv(csv_path)
+        self.assertEqual(written[0]["text"], "[sigh]そのままの本文")
+
+    def test_v5_rewritten_text_rejected_by_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path, wav_dir = self._make_dataset(tmp, [
+                {"file_name": "a.wav", "text": "そのままの本文", "speaker": "SPK"},
+            ])
+            self._run(
+                csv_path, wav_dir,
+                (["低めの声"], ["ゆっくり"], "勝手に書き換えられた本文"),
+                tag_caption=True,
+            )
+            written = self._read_csv(csv_path)
+        self.assertEqual(written[0]["text"], "そのままの本文")
 
     def test_v5_generation_failure_keeps_existing_values(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -253,7 +408,7 @@ class EmojiCaptionV5Tests(unittest.TestCase):
                 {"file_name": "a.wav", "text": "t", "speaker": "SPK",
                  "voice_captions": "既存voice", "style_captions": "既存style"},
             ])
-            self._run(csv_path, wav_dir, ("", ""), tag_caption=True)
+            self._run(csv_path, wav_dir, ([], [], None), tag_caption=True)
             written = self._read_csv(csv_path)
         self.assertEqual(written[0]["voice_captions"], "既存voice")
         self.assertEqual(written[0]["style_captions"], "既存style")
@@ -264,7 +419,7 @@ class EmojiCaptionV5Tests(unittest.TestCase):
                 {"file_name": "a.wav", "text": "t", "speaker": "SPK",
                  "voice_captions": "既存voice", "style_captions": ""},
             ])
-            results, calls = self._run(csv_path, wav_dir, ("出てはいけない", "x"))
+            results, calls = self._run(csv_path, wav_dir, (["出てはいけない"], ["x"], None))
             written = self._read_csv(csv_path)
         self.assertEqual(calls, [])
         self.assertEqual(written[0]["voice_captions"], "既存voice")
@@ -280,7 +435,7 @@ class EmojiCaptionV5Tests(unittest.TestCase):
                 writer = csv.DictWriter(f, fieldnames=["file_name", "text", "speaker"])
                 writer.writeheader()
                 writer.writerow({"file_name": "a.wav", "text": "t", "speaker": "SPK"})
-            self._run(csv_path, wav_dir, ("v", "s"), tag_caption=True)
+            self._run(csv_path, wav_dir, (["v"], ["s"], None), tag_caption=True)
             written = self._read_csv(csv_path)
         self.assertEqual(written[0]["voice_captions"], "v")
         self.assertEqual(written[0]["style_captions"], "s")
@@ -319,8 +474,12 @@ class EmojiCaptionV5Tests(unittest.TestCase):
 class LoadTagCaptionRulesTests(unittest.TestCase):
     def test_default_prompt_file_exists_and_nonempty(self):
         rules = dataset_tools.load_tag_caption_rules()
-        self.assertIn("VOICE:", rules)
-        self.assertIn("STYLE:", rules)
+        # 新様式の出力契約（JSONキー）を含むこと
+        self.assertIn("voice_captions", rules)
+        self.assertIn("style_captions", rules)
+        self.assertIn("transcript", rules)
+        # 音響特徴量ベースの禁止事項（文章意味からの推測禁止）を含むこと
+        self.assertIn("推測", rules)
 
     def test_custom_file_override(self):
         with tempfile.TemporaryDirectory() as tmp:

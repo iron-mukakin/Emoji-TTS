@@ -116,6 +116,10 @@ class TrainingV5EndToEndTests(unittest.TestCase):
                     env={**os.environ, "OMP_NUM_THREADS": "2"},
                     text=True,
                     capture_output=True,
+                    # 上記 setUp で PYTHONUTF8=1 を設定するため、親側も UTF-8 前提で読む
+                    # （OS コードページ cp932 での復号失敗を避ける）。
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=120,
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + "\n" + result.stderr)
@@ -224,6 +228,9 @@ class TrainingV5EndToEndTests(unittest.TestCase):
                     cwd=root_repo,
                     capture_output=True,
                     text=True,
+                    # setUp で PYTHONUTF8=1 を設定するため、親側も UTF-8 前提で読む
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=120,
                 )
 
@@ -406,6 +413,9 @@ class TrainingV5EndToEndTests(unittest.TestCase):
                     cwd=root_repo,
                     capture_output=True,
                     text=True,
+                    # setUp で PYTHONUTF8=1 を設定するため、親側も UTF-8 前提で読む
+                    encoding="utf-8",
+                    errors="replace",
                 )
                 self.assertNotEqual(rejected.returncode, 0)
                 self.assertIn("unrecognized arguments", rejected.stderr)
@@ -422,6 +432,9 @@ class TrainingV5EndToEndTests(unittest.TestCase):
                     cwd=root_repo,
                     capture_output=True,
                     text=True,
+                    # setUp で PYTHONUTF8=1 を設定するため、親側も UTF-8 前提で読む
+                    encoding="utf-8",
+                    errors="replace",
                 )
                 self.assertNotEqual(rejected.returncode, 0)
                 self.assertIn(message, rejected.stderr)
@@ -456,6 +469,9 @@ class TrainingV5EndToEndTests(unittest.TestCase):
                     cwd=root_repo,
                     capture_output=True,
                     text=True,
+                    # setUp で PYTHONUTF8=1 を設定するため、親側も UTF-8 前提で読む
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=120,
                 )
                 self.assertNotEqual(rejected.returncode, 0)

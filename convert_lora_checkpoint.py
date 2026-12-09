@@ -13,11 +13,6 @@
 """
 from __future__ import annotations
 
-import sys
-import io
-if hasattr(sys.stdout, "buffer"):
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", line_buffering=True)
-
 import argparse
 import inspect
 import shutil
@@ -228,6 +223,15 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    # CLI起動時のみ標準出力をUTF-8へ固定する（日本語ログ用）。
+    # インポート時に sys.stdout へ触ると、テスト等の呼び出し側で
+    # 既存ストリームがGCにより閉じられる副作用があるため、ここでは行わない。
+    import io
+    import sys
+
+    if hasattr(sys.stdout, "buffer"):
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", line_buffering=True)
+
     args = parse_args()
 
     input_full_dir = Path(args.input_full_dir).expanduser().resolve()

@@ -1007,18 +1007,106 @@ def _call_llm_voice_caption(
 
 _TAG_LINE_RE = re.compile(r"^\s*(VOICE|STYLE)\s*[:：]\s*(.*)$", flags=re.IGNORECASE)
 
-_TAG_MAX_LEN = 200  # 上流 v5 検証は "Voice: "+caption が256文字以内。本文は200文字に抑える
+_TAG_MAX_LEN = 200   # 上流 v5 検証は "Voice: "+caption が256トークン以内。本文は200文字に抑える
+_TAG_MAX_COUNT = 4   # アノテーション仕様書の候補数上限（2〜4個。超過分は切捨て）
+
+# インラインタグ（上流 irodori_tts/text_normalization.py の ANNOTATION_TAG_PATTERN と同一の正規表現）。
+# dataset_tools は torch 非依存で動作させる必要があるため、同一パターンをローカルに置く。
+_INLINE_TAG_RE = re.compile(r"\[[^\[\]]*\]|<[^<>]*>")
+_SCOPE_OPEN_RE = re.compile(r"<([A-Za-z_]+)>")
+_SCOPE_CLOSE_RE = re.compile(r"</([A-Za-z_]+)>")
+SCOPE_TAG_NAMES = ("whisper", "emphasis", "soft", "fast", "slow", "stress", "forceful")
+
+
+def _strip_inline_tags(text: str) -> str:
+    """[..] フリータグと <..> スコープタグを除去し、読み上げ本文だけを残す。"""
+    return _INLINE_TAG_RE.sub("", text)
+
+
+def _sanitize_caption_list(values) -> list[str]:
+    """LLM応答の caption 項目を安全な文字列リスト化する。
+
+    str / list[str] を受け取り、各項目は絵文字除去・前後空白除去・_TAG_MAX_LEN 超の切詰め。
+    空文字と重複を除き、高々 _TAG_MAX_COUNT 個まで残す（アノテーション仕様の2〜4候補）。
+    """
+    if isinstance(values, str):
+        candidates = [values]
+    elif isinstance(values, (list, tuple)):
+        candidates = [v for v in values if isinstance(v, str)]
+    else:
+        return []
+    result: list[str] = []
+    for value in candidates:
+        value = _strip_emoji_characters(value.strip())
+        if len(value) > _TAG_MAX_LEN:
+            value = value[:_TAG_MAX_LEN].rstrip()
+        if value and value not in result:
+            result.append(value)
+    return result[:_TAG_MAX_COUNT]
+
+
+def _serialize_caption_cell(captions: list[str]) -> str:
+    """caption候補をCSVセルの値にする。
+
+    0個 → 空文字（caption無し）、1個 → 平文、複数 → JSON文字列配列。
+    prepare_manifest._parse_caption_list が同じ規約で読み戻せる。
+    """
+    if not captions:
+        return ""
+    if len(captions) == 1:
+        return captions[0]
+    return json.dumps(captions, ensure_ascii=False)
+
+
+def _parse_tag_annotation_json(raw: str, log_fn=print):
+    """JSON形式のタグcaption応答を解析する。
+
+    想定（system_prompt_tag.txt の 出力規則）:
+        {"transcript": "...", "voice_captions": [...], "style_captions": [...],
+         "warnings": [...], "needs_review": false}
+    Markdownフェンスは除去して許容。解析できない場合は None。
+    成功時は {"voice": [...], "style": [...], "transcript": str|None} を返す。
+    """
+    if not raw:
+        return None
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        data = json.loads(text[start : end + 1])
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    transcript = data.get("transcript")
+    if not isinstance(transcript, str) or not transcript.strip():
+        transcript = None
+    # 品質管理（アノテーション仕様 §10）: LLM自身の Warning はログへ残す
+    warnings = data.get("warnings")
+    if isinstance(warnings, list):
+        for w in warnings:
+            if isinstance(w, str) and w.strip():
+                log_fn(f"  [LLM warning] {w.strip()}")
+    if data.get("needs_review") is True:
+        log_fn("  [LLM warning] needs_review=true（要確認として生成されました）")
+    return {
+        "voice": _sanitize_caption_list(data.get("voice_captions")),
+        "style": _sanitize_caption_list(data.get("style_captions")),
+        "transcript": transcript,
+    }
 
 
 def _parse_tag_captions(raw: str) -> tuple[str, str]:
-    """v5 caption生成応答を (voice_caption, style_caption) に分離する。
+    """旧フォーマット（VOICE:/STYLE: 2行）のフォールバック解析。
 
-    想定フォーマット（system_prompt_tag.txt）:
-        VOICE: <声質の短文>
-        STYLE: <話し方の短文>
     行头が VOICE:/STYLE:（大文字小文字・全角コロンは許容）の行のみ採用。
     本文は絵文字除去・前後空白除去。片方だけでも欠落時は空文字で返す。
-    どちらも無ければ ("", "") を返し、呼び出し側で失敗扱いとする。
+    JSON応答が主形式だが、ローカルLLMの素朴な2行出力も受けられるように維持する。
     """
     if not raw:
         return "", ""
@@ -1041,7 +1129,31 @@ def _parse_tag_captions(raw: str) -> tuple[str, str]:
     return voice, style
 
 
+def _validated_tagged_text(original: str, tagged: str | None, log_fn=print) -> str:
+    """LLMのtranscriptが「原文へタグを加えただけ」の場合のみ採用する（text列の完全性ガード）。
+
+    条件: インラインタグを除去した本文が原文と（空白を詰めた形で）完全一致、
+    スコープタグは SCOPE_TAG_NAMES の7種のみで開始・終了が個数対応すること。
+    条件を満たさない場合は原文を返し、ログに理由を出す。
+    """
+    if not tagged or tagged.strip() == original.strip():
+        return original
+    norm = lambda s: re.sub(r"\s+", "", s)
+    if norm(_strip_inline_tags(tagged)) != norm(original):
+        log_fn("  [TAG GUARD] タグ除去後の本文が原文と一致しないため text列は原文を維持します")
+        return original
+    opens = _SCOPE_OPEN_RE.findall(tagged)
+    closes = _SCOPE_CLOSE_RE.findall(tagged)
+    for name in set(opens) | set(closes):
+        if name not in SCOPE_TAG_NAMES or opens.count(name) != closes.count(name):
+            log_fn(f"  [TAG GUARD] 未対応・不均衡なスコープタグ (<{name}>) のため text列は原文を維持します")
+            return original
+    log_fn("  [TAG] text列へインラインタグを挿入しました")
+    return tagged
+
+
 def _call_llm_tags(
+    text: str,
     features: dict,
     api_provider: str,
     api_key: str = "",
@@ -1049,22 +1161,25 @@ def _call_llm_tags(
     model_name: str = "",
     system_prompt: str = "",
     log_fn=print,
-) -> tuple[str, str]:
-    """音響特徴量のみから v5 の voice/style caption を生成する。
+) -> tuple[list[str], list[str], str | None]:
+    """文字起こしテキスト＋音響特徴量から v5 アノテーションを生成する。
 
-    戻り値: (voice_caption, style_caption)。生成失敗時は ("", "")。
-    文字起こしテキストは一切参照しない。
+    出力（アノテーション仕様・system_prompt_tag.txt 準拠）:
+      - voice_captions / style_captions: 各2〜4候補（日本語・英語を含む）のリスト
+      - tagged_text: インラインタグを挿入した本文（タグ無し・解析不能なら None）
+    戻り値: (voice_captions, style_captions, tagged_text)。全体失敗時は ([], [], None)。
+    声質・話し方は音響特徴量を根拠とする（文章意味からの推測はシステムプロンプトで禁止）。
     system_prompt が空の場合は gui_setting/ の既定ファイルから読み込む。
     """
     try:
         from openai import OpenAI
     except ImportError:
         log_fn("[ERROR] openai パッケージが見つかりません。pip install openai")
-        return "", ""
+        return [], [], None
 
     if not features:
         log_fn("  [TAG CAP SKIP] 音響特徴量が空のためcaptionを生成できません")
-        return "", ""
+        return [], [], None
 
     base_url = api_base_url or API_BASE_URLS.get(api_provider, "")
     model = model_name or API_DEFAULT_MODELS.get(api_provider, "")
@@ -1072,7 +1187,7 @@ def _call_llm_tags(
     client = OpenAI(api_key=key, base_url=base_url)
 
     features_str = "\n".join(f"  {k}: {v}" for k, v in features.items())
-    user_message = f"【音響特徴量】\n{features_str}"
+    user_message = f"【テキスト】\n{text}\n\n【音響特徴量】\n{features_str}"
 
     if not model:
         model = "local-model"
@@ -1085,20 +1200,29 @@ def _call_llm_tags(
                 {"role": "user", "content": user_message},
             ],
             temperature=0.2,
-            max_tokens=300,
+            max_tokens=1200,
         )
         raw_content = resp.choices[0].message.content
         if raw_content is None:
             log_fn("  [TAG CAP WARN] LLMがNoneを返しました（tool_call応答の可能性）")
-            return "", ""
-        voice, style = _parse_tag_captions(raw_content.strip())
-        if not voice and not style:
-            log_fn("  [TAG CAP WARN] VOICE:/STYLE: 形式で解析できませんでした")
-            return "", ""
-        return voice, style
+            return [], [], None
+        raw_content = raw_content.strip()
+        parsed = _parse_tag_annotation_json(raw_content, log_fn=log_fn)
+        if parsed is not None:
+            if parsed["transcript"] is None and not parsed["voice"] and not parsed["style"]:
+                log_fn("  [TAG CAP WARN] JSONは解析できましたが項目が空です")
+                return [], [], None
+            return parsed["voice"], parsed["style"], parsed["transcript"]
+        # フォールバック: 旧 VOICE:/STYLE: 2行形式（text列のタグ付けなし）
+        voice, style = _parse_tag_captions(raw_content)
+        if voice or style:
+            log_fn("  [TAG CAP WARN] JSONでないため旧2行形式で解析しました")
+            return ([voice] if voice else []), ([style] if style else []), None
+        log_fn("  [TAG CAP WARN] JSON/VOICE:・STYLE: 形式で解析できませんでした")
+        return [], [], None
     except Exception as e:
         log_fn(f"  [TAG CAP ERROR] {e}")
-        return "", ""
+        return [], [], None
 
 
 def emoji_caption(
@@ -1128,7 +1252,9 @@ def emoji_caption(
         → 音響特徴量パラメーターのみを入力。文字起こし内容は一切参照しない。
       - voice_captions/style_captions列（v5・tag_caption有効時のみ）:
         音声スタイルキャプション（TAG_CAPTION_RULESルール）
-        → 音響特徴量パラメーターのみを入力。text列は変更しない（v5は絵文字caption不使用）。
+        → 文字起こしテキストと音響特徴量パラメーターを入力に、各2〜4候補（日本語・英語）を生成。
+          text列へは根拠のあるインラインタグ（[sigh] や <whisper>…</whisper>）だけを挿入する
+          （タグ除去後の本文が原文と一致する場合のみ更新）。v5は絵文字caption不使用。
 
     入力CSV: file_name, text（必須カラム）
     出力CSV列仕様は model_version に従う:
@@ -1137,7 +1263,8 @@ def emoji_caption(
       v3_voicedesign : + caption（voice_caption有効時は音声分析で生成、無効時は既存値維持）
       v4             : + speaker（維持） + caption（voice_caption有効時は音声分析で生成）
       v5             : + speaker（維持） + voice_captions,style_captions
-                       （tag_caption有効時は音声分析で生成、無効時は既存値維持。textは不変）
+                       （tag_caption有効時は音声分析で生成、無効時は既存値維持。
+                        text列には根拠のあるインラインタグのみ挿入）
       未指定         : 従来の voice_design フラグ挙動と互換
 
     Parameters
@@ -1286,29 +1413,36 @@ def emoji_caption(
             updated = dict(rec)
             updated["text"] = emoji_text
 
-        # ── LLM呼び出し3: v5音声スタイルcaption（voice_captions/style_captions列） ──
-        # TAG_CAPTION_RULESシステムプロンプトのみ使用。文字起こし内容は渡さない。
-        # v5ではtext列（絵文字caption）を一切変更しない。
+        # ── LLM呼び出し3: v5タグcaption（text列のインラインタグ + voice_captions/style_captions列） ──
+        # TAG_CAPTION_RULESシステムプロンプトのみ使用。音響特徴量を根拠に生成する。
+        # text列は「タグ除去で原文と一致」し、スコープタグが7種規約に合う場合のみ更新する。
+        # 絵文字caption（v1〜v4のtext注釈）はv5では使わない。
         if tag_analysis:
-            voice_cap, style_cap = ("", "")
-            if features:
-                voice_cap, style_cap = _call_llm_tags(
-                    features,
-                    api_provider=api_provider,
-                    api_key=api_key,
-                    api_base_url=api_base_url,
-                    model_name=model_name,
-                    system_prompt=tag_prompt,
-                    log_fn=log_fn,
-                )
-            if not voice_cap and not style_cap:
-                log_fn("  [WARN] 音声スタイルcaption生成失敗。既存値を維持します。")
-                voice_cap = rec.get("voice_captions", "") or ""
-                style_cap = rec.get("style_captions", "") or ""
-            log_fn(f"  → voice_captions: {voice_cap}")
-            log_fn(f"  → style_captions: {style_cap}")
-            updated["voice_captions"] = voice_cap
-            updated["style_captions"] = style_cap
+            voice_caps, style_caps, tagged_text = _call_llm_tags(
+                text, features,
+                api_provider=api_provider,
+                api_key=api_key,
+                api_base_url=api_base_url,
+                model_name=model_name,
+                system_prompt=tag_prompt,
+                log_fn=log_fn,
+            )
+            if not voice_caps and not style_caps and tagged_text is None:
+                log_fn("  [WARN] v5タグcaption生成失敗。caption列の既存値・text列を維持します。")
+                updated["voice_captions"] = rec.get("voice_captions", "") or ""
+                updated["style_captions"] = rec.get("style_captions", "") or ""
+            else:
+                new_text = _validated_tagged_text(text, tagged_text, log_fn=log_fn)
+                if new_text != text:
+                    updated["text"] = new_text
+                    text = new_text
+                if voice_caps:
+                    updated["voice_captions"] = _serialize_caption_cell(voice_caps)
+                if style_caps:
+                    updated["style_captions"] = _serialize_caption_cell(style_caps)
+                log_fn(f"  → text: {text}")
+                log_fn(f"  → voice_captions: {updated.get('voice_captions', '')}")
+                log_fn(f"  → style_captions: {updated.get('style_captions', '')}")
 
         results.append(updated)
 
@@ -1345,7 +1479,7 @@ def emoji_caption(
         writer.writerows(results)
 
     if tag_analysis:
-        mode_label = "v5音声スタイルcaption生成（voice/style列・textは不変）"
+        mode_label = "v5音声スタイルcaption生成（voice/style列・text列へインラインタグ挿入）"
     elif voice_analysis and keep_speaker:
         mode_label = "絵文字キャプション＋音声分析キャプション（speaker列維持）"
     elif voice_analysis:
@@ -1475,7 +1609,8 @@ def _add_emoji_caption_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--voice-caption", action="store_true",
                    help="caption列を音声分析キャプションで生成・上書きする（caption列を持つバージョンでのみ有効）")
     p.add_argument("--tag-caption", action="store_true",
-                   help="v5のvoice_captions/style_captions列を音声分析で生成・上書きする（v5でのみ有効。text列は変更しない）")
+                   help="v5のvoice_captions/style_captions列（各2〜4候補・日英）を音声分析で生成・上書きし、"
+                        "根拠のあるインラインタグをtext列へ挿入する（v5でのみ有効）")
     p.add_argument("--emoji-prompt-file", default=None,
                    help=f"絵文字キャプション用システムプロンプトtxt "
                         f"[default: {DEFAULT_EMOJI_PROMPT_FILE}]")
@@ -1852,7 +1987,7 @@ def _launch_gui() -> None:
         variable=e_voicecap,
     ).grid(row=6, column=0, columnspan=3, sticky="w", padx=4)
     tk.Checkbutton(
-        ef, text="v5: voice/style caption列を音声分析で生成（--tag-caption。text列は変更しない）",
+        ef, text="v5: voice/style caption列（各2〜4候補・日英）を生成し、text列へインラインタグ挿入（--tag-caption）",
         variable=e_tagcap,
     ).grid(row=7, column=0, columnspan=3, sticky="w", padx=4)
 

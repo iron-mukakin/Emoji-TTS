@@ -48,6 +48,43 @@ class GradioV5WiringTests(unittest.TestCase):
         self.assertIn("voice_captions", text)
         self.assertIn("style_captions", text)
 
+    # --- DSタブ: バージョン連動UI（絵文字caption ⇔ タグcaption の切替） ------------------
+
+    def test_v5_hides_emoji_ui_and_enables_tag_ui(self):
+        updates = self.gradio_app._ds_version_ui_updates("v5", "acoustic")
+        (speaker_row, caption_row, caption_text,
+         ec_accordion, ec_enabled, tc_accordion, tc_enabled) = updates
+        self.assertTrue(speaker_row["visible"])
+        self.assertFalse(caption_row["visible"])
+        self.assertFalse(ec_accordion["visible"])
+        self.assertFalse(ec_enabled["value"])
+        self.assertTrue(tc_accordion["visible"])
+        self.assertTrue(tc_accordion["open"])
+        self.assertTrue(tc_enabled["value"])
+
+    def test_v4_acoustic_shows_emoji_ui_and_hides_tag_ui(self):
+        updates = self.gradio_app._ds_version_ui_updates("v4", "acoustic")
+        (_speaker_row, caption_row, _caption_text,
+         ec_accordion, ec_enabled, tc_accordion, tc_enabled) = updates
+        self.assertTrue(caption_row["visible"])
+        self.assertTrue(ec_accordion["visible"])
+        self.assertTrue(ec_enabled["value"])
+        self.assertFalse(tc_accordion["visible"])
+        self.assertFalse(tc_enabled["value"])
+
+    def test_v4_fixed_does_not_force_emoji_enabled(self):
+        updates = self.gradio_app._ds_version_ui_updates("v4", "fixed")
+        ec_enabled = updates[4]
+        self.assertTrue(updates[3]["visible"])
+        self.assertNotIn("value", ec_enabled)  # 自動変更しない（gr.update()）
+
+    def test_v3_v1_hide_caption_ui(self):
+        for version in ("v3", "v1", ""):
+            with self.subTest(version=version):
+                updates = self.gradio_app._ds_version_ui_updates(version, "acoustic")
+                self.assertFalse(updates[1]["visible"])  # caption_row
+                self.assertFalse(updates[5]["visible"])  # tc_accordion
+
     # --- PMタブ: prepare_manifest コマンド生成 -------------------------------------------
 
     def test_model_v5_command_uses_default_caption_columns(self):
