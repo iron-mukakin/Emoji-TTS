@@ -27,7 +27,7 @@ from typing import Any
 # ──────────────────────────── フォーク版バージョン管理 ────────────────────────────
 # このフォーク独自の版数。管理規則と台帳は docs/version_management.md に記録する。
 # 台帳に新しい行を足すとき、この値も必ず同じ最終行へ同期して更新すること。
-FORK_VERSION = "2.35"
+FORK_VERSION = "2.40"
 # 追随している上流 Irodori-TTS の基準（v5 Small リリース）。
 FORK_BASE_UPSTREAM = "Irodori-TTS v5 Small (upstream 2cb61fb)"
 

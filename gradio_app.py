@@ -46,13 +46,15 @@ from lora_merge import (
     peek_adapter_version,
 )
 
-from irodori_tts.legacy_v4.quantization import (
+# 量子化タブは世代ディスパッチ入口（ルート quantize_checkpoint.py、フォーク拡張 v5対応 5/6）を使う。
+# 定数は v5/legacy 両モジュールで同一値のため上流側の irodori_tts.quantization から取る。
+from irodori_tts.quantization import (
     DEFAULT_INT4_GROUP_SIZE,
     INT4_GROUP_SIZES,
     QUANTIZATION_CLI_CHOICES,
     QUANTIZATION_PROFILES,
 )
-from irodori_tts.legacy_v4.quantize_checkpoint import (
+from quantize_checkpoint import (
     default_output_path,
     quantize_checkpoint,
 )
@@ -232,27 +234,52 @@ def _run_create_speaker(
     if not wav_path or not Path(wav_path).is_file():
         return "エラー: WAVファイルを選択してください。"
 
-    # ── ガードレール: キャッシュ済み runtime を直接使用 ──────────────
+    # ── ガードレール: キャッシュ済み runtime を直接使用（世代ディスパッチ） ──────
     # get_cached_runtime() による暗黙の再ロードを防止する。
-    # キャッシュ未ロードの場合はエラーを返す。
-    # キャッシュ済みの場合は codec_repo も含めてそのまま流用する。
-    from irodori_tts.legacy_v4.inference_runtime import _RUNTIME_CACHE_KEY, _RUNTIME_CACHE_VALUE
-    _cached_runtime = _RUNTIME_CACHE_VALUE
-    _cached_key = _RUNTIME_CACHE_KEY
+    # 選択中チェックポイントの世代に対応するキャッシュ（v5 と legacy_v4 は独立）を参照し、
+    # 未ロードの場合はエラーを返す。キャッシュ済みの場合は codec_repo も含めてそのまま流用する。
+    # （フォーク拡張: v5対応 5/6）
+    _ckpt_raw = str(checkpoint).strip()
+    _spk_generation = _peek_model_version_from_checkpoint(_ckpt_raw)
+    if _spk_generation == "v5":
+        from irodori_tts.inference_runtime import (
+            _RUNTIME_CACHE_KEY as _V5_RUNTIME_CACHE_KEY,
+            _RUNTIME_CACHE_VALUE as _V5_RUNTIME_CACHE_VALUE,
+        )
+        _cached_runtime = _V5_RUNTIME_CACHE_VALUE
+        _cached_key = _V5_RUNTIME_CACHE_KEY
+    else:
+        from irodori_tts.legacy_v4.inference_runtime import _RUNTIME_CACHE_KEY, _RUNTIME_CACHE_VALUE
+        _cached_runtime = _RUNTIME_CACHE_VALUE
+        _cached_key = _RUNTIME_CACHE_KEY
 
-    if _cached_runtime is None:
+    if _cached_runtime is None or _cached_key is None:
         return (
-            "エラー: モデルが読み込まれていません。\n"
-            "先に「📥 モデル読み込み」ボタンを押してください。"
+            "エラー: 選択中のチェックポイントに対応するモデルが読み込まれていません。\n"
+            "（v5 と v1〜v4 のランタイムは別々にキャッシュされます）\n"
+            "推論タブで同じチェックポイントを選択して「📥 モデル読み込み」ボタンを押してください。"
         )
 
     # checkpoint / device / precision の一致確認（codec_repo はキャッシュから自動使用）
     try:
-        runtime_key = _build_runtime_key(
-            checkpoint, model_device, model_precision,
-            codec_device, codec_precision, False, "（なし）",
-            codec_repo=_cached_key.codec_repo,
-        )
+        if _spk_generation == "v5":
+            # v5 の RuntimeKey にはウォーターマーク・LoRA・compile フィールドが無い
+            # （推論タブの _load_model_v5 と同じ組み立て）。
+            runtime_key = V5RuntimeKey(
+                checkpoint=_resolve_checkpoint_path_infer(_ckpt_raw),
+                model_device=str(model_device),
+                codec_repo=_cached_key.codec_repo,
+                model_precision=str(model_precision),
+                codec_device=str(codec_device),
+                codec_precision=str(codec_precision),
+                split_rare_tokens=getattr(_cached_key, "split_rare_tokens", False),
+            )
+        else:
+            runtime_key = _build_runtime_key(
+                checkpoint, model_device, model_precision,
+                codec_device, codec_precision, False, "（なし）",
+                codec_repo=_cached_key.codec_repo,
+            )
     except Exception as e:
         return f"エラー: チェックポイントパスが無効です。\n{e}"
 
@@ -497,6 +524,11 @@ def _model_version_info_from_cfg(model_cfg):
         "use_duration_predictor": getattr(model_cfg, "use_duration_predictor", False),
         "use_caption_condition": getattr(model_cfg, "use_caption_condition", False),
     }
+    # v5 の ModelConfig には prefix_dim がある（v1〜v4 の config にはこのキーは無い）。
+    # classify_model_version はキーの存在で v5 判定するため、v4 系ではキー自体を追加しない。
+    prefix_dim = getattr(model_cfg, "prefix_dim", None)
+    if prefix_dim is not None:
+        cfg_dict["prefix_dim"] = prefix_dim
     return model_version.classify_model_version(cfg_dict)
 
 
@@ -2802,8 +2834,17 @@ def _run_quantize_ui(
     except Exception as e:
         return f"量子化失敗: {e}"
 
+    # フォーク拡張（v5対応 5/6）: 世代はレポートに含まれる（v5=上流コア / v1〜v4=legacy_v4 経路）
+    generation = str(report.get("generation") or "")
+    try:
+        version_label = model_version.version_info(generation).label
+    except ValueError:
+        version_label = generation or "unknown"
+    route_note = "v5コア（上流経路）" if generation == "v5" else "legacy_v4（v1〜v4旧経路）"
+
     lines = [
         "✅ 量子化が完了しました。出力は推論タブでそのまま選択できます。",
+        f"モデル世代: {version_label} / 量子化経路: {route_note}",
         f"入力: {report['input_path']}",
         f"保存: {report['output_path']}",
         f"量子化方式: {report['quantization']}",
@@ -3576,7 +3617,7 @@ def build_ui() -> gr.Blocks:
                             gr.Markdown(
                                 "`--speaker-inversion` 学習で生成された `*.speaker.safetensors` を\n"
                                 "話者条件として直接使用します（参照音声のエンコード不要）。\n\n"
-                                "> 学習済みモデル（v4系）でのみ利用できます。選択時は他の参照音声指定と排他です。"
+                                "> v4系・v5の学習済みモデルで利用できます（ファイル形式は世代共通）。選択時は他の参照音声指定と排他です。"
                             )
                             with gr.Row():
                                 si_embed_select = gr.Dropdown(
@@ -6212,7 +6253,8 @@ def build_ui() -> gr.Blocks:
                 gr.Markdown(
                     "## モデル量子化\n"
                     "推論用 `.safetensors` チェックポイントを torchao 量子化チェックポイント（int8 / int4 / float8）へ変換します。\n"
-                    "出力ファイルはそのまま推論タブ・推論CLIで読み込めます。\n\n"
+                    "出力ファイルはそのまま推論タブ・推論CLIで読み込めます。\n"
+                    "v5 チェックポイントと v1〜v4 チェックポイントの両方に対応しています（世代はファイルから自動判別し、v1〜v4 は旧量子化経路で処理します）。\n\n"
                     "> **前提**: torchao のインストールが必要です（`uv sync --extra quantization`）\n"
                     "> **注意**: 量子化済みチェックポイントは推論専用です。学習再開や再量子化には使用できません。\n"
                     "> 学習チェックポイント（`.pt`）が対象の場合は、先にチェックポイント変換タブで `.safetensors` へ変換してください。"
