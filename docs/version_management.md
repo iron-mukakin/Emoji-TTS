@@ -70,12 +70,12 @@ v5 は上流由来の `irodori_tts/` コア、v1〜v4 は `irodori_tts/legacy_v4
 | **2.20** | 作業ツリー（v5対応 1/6） | 2026-12-09 | v5対応(1/6): v4.1コアの legacy_v4 分離・上流 v5 コア導入・推論ディスパッチ（infer.py・Gradio）・上流テスト移植・v5タグヘルパー・install.bat 更新・版数管理導入 | 追随 | +0.05 |
 | **2.25** | 作業ツリー（v5対応 2/6） | 2026-12-09 | v5対応(2/6): train.py 入口に世代ディスパッチ（v5→上流学習パイプライン、v1〜v4・未判定→レガシー実装のまま）、上流 train.py 本文を irodori_tts/training/entry.py として採用、上流 v5 学習 config 5本 adoption、ディスパッチテスト追加、上流 end-to-end 学習テストの派生移植（変換・推論ステップは 4/6 まで除外、CPU DDP は Windows 環境で skip） | 追随 | +0.05 |
 | **2.30** | 作業ツリー（v5対応 3/6） | 2026-12-09 | v5対応(3/6): lora_train.py に v5 base ディスパッチ（メタデータ軽量判別→v5は上流 irodori_tts.lora.apply_lora 経路、v1〜v4は従来経路のまま）、model_version v5既定を上流プリセット名 diffusion_attn/auto に、v5駆動 _run_v5_lora_training（上流 config_checks/data/model_setup/optim 利用、保存契約・EMA・early stopping・メトリクスログはフォーク共通）、--resume-lora は _full の trainer_state.pt から継続、convert_lora_checkpoint の ema_shadow 新形式読込、テスト tests/test_lora_v5.py 追加 | 追随 | +0.05 |
+| **2.35** | 作業ツリー（v5対応 4/6） | 2026-12-09 | v5対応(4/6): merge.py に v5 部分マージ グループ表（text_backbone/caption/style/prefix/duration 追加、text/speaker 等は v4 共通名維持）と model_config・キーからの表選択、チェックポイント世代共通読込 _read_checkpoint_meta、v5 形式保存 save_merged_v5（config_json+text_encoder_config_json・tokenizer/ 同梱）、世代違い（v5↔v1〜v4）の明示拒否、blocks.* 条件キーの判定をモジュールパス基準に修正（旧実装では .weight 付きキーに一度も一致せず、v4 の text/speaker 分担が文書通り効ようになる）。lora_merge.py はアダプタ世代判定（_full の trainer_state.pt model_config→v5 固有キー）と世代違い拒否・v5 表使用で対応。convert_checkpoint_to_safetensors.py は上流 v5 版（.pt/LoRAアダプタ焼込み+tokenizer同梱）を採用し、v1〜v4 の .pt は irodori_tts/legacy_v4/convert_checkpoint_to_safetensors.py（旧実装移設・挙動不変）へ振り分け。テスト: tests/test_merge_v5.py 追加、test_training_v5_e2e.py に変換・推論ステップ復元（DDP はそのブロックのみ条件実行化） | 追随 | +0.05 |
 
 ## 予定（次の増分）
 
 | 段階 | 内容（予定） | 増分 | 到達版 |
 |---|---|---|---|
-| v5対応 4/6 | マージ・変換系の v5 対応 | +0.05 | 2.35 |
 | v5対応 5/6 | 量子化タブ・スピーカー系の v5 対応 | +0.05 | 2.40 |
 | v5対応 6/6 | README・仕上げ | +0.05 | 2.45 |
 

@@ -3,10 +3,10 @@
 オフラインで tiny モデルを train.py サブプロセスで走らせ、RF 学習・resume・
 Duration Predictor 学習・MeanFlow 蒸留・初期化監査（v4.1 重みからの分割）・
 best-val 保持・不正なオプション/設定キーの拒否・DDP・LoRA・Speaker Inversion を
-確認する。変換エクスポート（convert_checkpoint_to_safetensors.py）と推論の各ステップは
-v5 対応 4/6 の範囲のため、ここでは上流テストから除外している（v5対応 4/6 で
-上流原版ごと採用する）。CPU DDP は Windows のこの開発環境では gloo が起動できない
-ため subTest として skip する（Linux CI では実行される）。遅い（約2分）:
+確認する。変換エクスポート（convert_checkpoint_to_safetensors.py）と推論の各ステップも
+含む（v5対応 4/6 で上流原版の該当ステップを復元）。CPU DDP は Windows のこの開発
+環境では gloo が起動できないため、そのブロックのみ実行を省略する（Linux CI では
+実行される。変換・推論を含む残りのステップはどちらの環境でも実行する）。遅い（約2分〜）:
 実行ごとに train.py サブプロセスを起動する。
 """
 
@@ -354,6 +354,13 @@ class TrainingV5EndToEndTests(unittest.TestCase):
             torch.save(teacher, teacher_path)
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn("mismatch for 'text_add_bos': checkpoint=True", rejected.stderr)
+            run(
+                "convert_checkpoint_to_safetensors.py",
+                str(root / "meanflow_distill/checkpoint_final.pt"),
+                "--output",
+                str(root / "export/model.safetensors"),
+            )
+            self.assertTrue((root / "export/tokenizer/tokenizer_config.json").exists())
             # Exercise the shared trainer's retained features, including epoch
             # propagation to persistent workers and best-validation retention.
             retention = {
@@ -458,54 +465,56 @@ class TrainingV5EndToEndTests(unittest.TestCase):
             # torchrun --standalone の C10d TCP store が確立できない（upstream CI の Linux は
             # libuv 対応で通る）。同等の起動として、torchrun と同じ環境変数（RANK 等）で
             # 2 プロセスを直接起動する。CPU は distributed.py の gloo 経路になる。
-            if os.name == "nt":
-                # フォーク拡張: この Windows 環境では gloo がホスト名に解決された
-                # アドレス（Docker 由来の非ローカル IP）をバインドできず
-                # init_process_group が失敗するため、CPU DDP は実行できない。
-                self.skipTest("gloo CPU DDP is not available on this Windows dev machine")
-            ddp_env = {
-                **os.environ,
-                "OMP_NUM_THREADS": "2",
-                "MASTER_ADDR": "127.0.0.1",
-                "MASTER_PORT": "29517",
-                "WORLD_SIZE": "2",
-            }
-            ddp_procs = [
-                subprocess.Popen(
-                    [
-                        sys.executable,
-                        "train.py",
-                        "--config",
-                        str(root / "rf.yaml"),
-                        "--device",
-                        "cpu",
-                        "--max-steps",
-                        "2",
-                        "--output-dir",
-                        str(root / "ddp"),
-                        "--init-checkpoint",
-                        str(root / "rf/checkpoint_final.pt"),
-                    ],
-                    cwd=root_repo,
-                    env={**ddp_env, "RANK": str(rank), "LOCAL_RANK": str(rank)},
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    # フォーク拡張: ネイティブ層の警告が OS コードページで混入するため、
-                    # 子プロセス出力は UTF-8 前提で replacement により読む。
-                    encoding="utf-8",
-                    errors="replace",
+            # フォーク拡張（v5対応 4/6）: 以前はここで self.skipTest() を呼んでいたため、
+            # gloo が起動できないこの Windows 環境ではテストメソッドの残り（LoRA 学習・
+            # 変換・推論の各ステップ）も全て中断されていた。DDP が起動できないことは次の
+            # ブロックだけの制約なので、条件付き実行に変更して残りのステップは実行する。
+            if os.name != "nt":
+                ddp_env = {
+                    **os.environ,
+                    "OMP_NUM_THREADS": "2",
+                    "MASTER_ADDR": "127.0.0.1",
+                    "MASTER_PORT": "29517",
+                    "WORLD_SIZE": "2",
+                }
+                ddp_procs = [
+                    subprocess.Popen(
+                        [
+                            sys.executable,
+                            "train.py",
+                            "--config",
+                            str(root / "rf.yaml"),
+                            "--device",
+                            "cpu",
+                            "--max-steps",
+                            "2",
+                            "--output-dir",
+                            str(root / "ddp"),
+                            "--init-checkpoint",
+                            str(root / "rf/checkpoint_final.pt"),
+                        ],
+                        cwd=root_repo,
+                        env={**ddp_env, "RANK": str(rank), "LOCAL_RANK": str(rank)},
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        # フォーク拡張: ネイティブ層の警告が OS コードページで混入するため、
+                        # 子プロセス出力は UTF-8 前提で replacement により読む。
+                        encoding="utf-8",
+                        errors="replace",
+                    )
+                    for rank in (0, 1)
+                ]
+                for proc in ddp_procs:
+                    ddp_stdout, ddp_stderr = proc.communicate(timeout=240)
+                    self.assertEqual(
+                        proc.returncode, 0, (ddp_stdout or "") + "\n" + (ddp_stderr or "")
+                    )
+                self.assertEqual(
+                    torch.load(
+                        root / "ddp/checkpoint_final.pt", map_location="cpu", weights_only=False
+                    )["step"],
+                    2,
                 )
-                for rank in (0, 1)
-            ]
-            for proc in ddp_procs:
-                ddp_stdout, ddp_stderr = proc.communicate(timeout=240)
-                self.assertEqual(proc.returncode, 0, (ddp_stdout or "") + "\n" + (ddp_stderr or ""))
-            self.assertEqual(
-                torch.load(
-                    root / "ddp/checkpoint_final.pt", map_location="cpu", weights_only=False
-                )["step"],
-                2,
-            )
             for mode, settings in (
                 (
                     "lora",
@@ -557,3 +566,102 @@ class TrainingV5EndToEndTests(unittest.TestCase):
                 "--output-dir",
                 str(root / "lora_resumed"),
             )
+            # v5対応 4/6: LoRA アダプタ目录からベースモデルへの焼き込み変換（上の
+            # convert_checkpoint_to_safetensors.py の LoRA 経路）を実行する。
+            run(
+                "convert_checkpoint_to_safetensors.py",
+                str(root / "lora_resumed/checkpoint_final"),
+                "--output",
+                str(root / "merged/model.safetensors"),
+            )
+            from irodori_tts.checkpoint import build_model, load_checkpoint
+
+            _, merged_config, inference_config, _ = load_checkpoint(
+                root / "merged/model.safetensors"
+            )
+            self.assertEqual(merged_config["text_special_tokens"], list(SCOPED_ANNOTATION_TOKENS))
+            self.assertEqual(inference_config["sampling"]["max_clip_frames"], 120)
+            self.assertNotIn("max_target_frames", inference_config["sampling"])
+
+            from types import SimpleNamespace
+            from unittest.mock import patch
+
+            from irodori_tts.inference_runtime import InferenceRuntime, RuntimeKey, SamplingRequest
+            from irodori_tts.tokenizer import PretrainedTextTokenizer
+
+            for exported in ("export/model.safetensors", "merged/model.safetensors"):
+                build_model(load_checkpoint(root / exported))
+
+            checkpoint = load_checkpoint(root / "duration_only/checkpoint_final.pt")
+            model = build_model(checkpoint)
+            tokenizer = PretrainedTextTokenizer.from_pretrained(
+                str(root / "tokenizer"),
+                add_bos=False,
+                special_tokens=model.cfg.text_special_tokens_resolved,
+                base_vocab_size=model.cfg.text_vocab_size,
+            )
+            codec = SimpleNamespace(
+                sample_rate=50,
+                model=SimpleNamespace(hop_length=2),
+                decode_latent=lambda z: z[:, :, :1].transpose(1, 2).repeat_interleave(2, -1),
+            )
+            with patch(
+                "irodori_tts.inference_runtime.SilentCipherWatermarker",
+                return_value=SimpleNamespace(ready=False),
+            ):
+                runtime = InferenceRuntime(
+                    key=RuntimeKey(
+                        checkpoint=str(root / "rf/checkpoint_final.pt"),
+                        model_device="cpu",
+                        codec_device="cpu",
+                        model_precision="fp32",
+                    ),
+                    model_cfg=model.cfg,
+                    train_cfg={**checkpoint.train_config, "max_text_len": 32},
+                    model=model.eval(),
+                    tokenizer=tokenizer,
+                    codec=codec,
+                )
+            request = SamplingRequest(
+                text="[calm]<slow>hello world</slow>",
+                voice_caption="low",
+                style_caption="calm",
+                seconds=1,
+                num_steps=2,
+                seed=4,
+                trim_tail=False,
+                lora_adapter=str(root / "lora_resumed/checkpoint_final"),
+            )
+            result = runtime.synthesize(request, log_fn=lambda _: None)
+            self.assertEqual(result.audio.shape, (1, 50))
+            self.assertTrue(torch.isfinite(result.audio).all())
+            self.assertTrue(runtime._lora_adapter_names)
+            from dataclasses import replace
+
+            embedding = next((root / "inversion").glob("checkpoint_final*.safetensors"))
+            inversion = replace(
+                request,
+                lora_adapter=None,
+                ref_embed=str(embedding),
+                voice_caption=None,
+                num_candidates=2,
+            )
+            # One learned embedding serves every candidate; each draws its own noise.
+            for options in (
+                {"speaker_uncond_mode": "noise"},
+                {"speaker_uncond_mode": "mask"},
+                {"cfg_guidance_mode": "alternating"},
+            ):
+                with self.subTest(options):
+                    result = runtime.synthesize(
+                        replace(inversion, **options), log_fn=lambda _: None
+                    )
+                    self.assertEqual(len(result.audios), 2)
+                    self.assertTrue(all(torch.isfinite(audio).all() for audio in result.audios))
+                    self.assertEqual(result.audios[0].shape, (1, 50))
+                    self.assertFalse(torch.equal(*result.audios))
+            automatic = runtime.synthesize(
+                replace(request, lora_adapter=None, seconds=None), log_fn=lambda _: None
+            )
+            self.assertGreater(automatic.audio.shape[-1], 0)
+            self.assertTrue(torch.isfinite(automatic.audio).all())

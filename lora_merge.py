@@ -16,8 +16,8 @@ lora_merge.py - Irodori-TTS LoRAマージユーティリティ
   LoRAアダプタをベースモデルに焼き込みマージして新しいモデルファイルを生成する。
   単体・複数合成・焼き込み後マージ・部分焼き込みに対応。
 
-  v1 (latent_dim=128) / v2 (latent_dim=32) 両対応。
-  バージョン不一致時はエラーを返して処理しない。
+  v1 (latent_dim=128) / v2 (latent_dim=32) / v3 / v4 / v5 対応（v5対応 4/6で v5 追加）。
+  世代違い（v5 と v1〜v4 の混在）やバージョン不一致はエラーを返して処理しない。
 """
 from __future__ import annotations
 
@@ -34,14 +34,20 @@ from merge import (
     LAYER_GROUPS,
     _load_weights,
     _load_model_config,
+    _read_checkpoint_meta,
     _key_group,
     _slerp_tensor,
+    configure_merge_groups,
+    configure_merge_groups_from_keys,
+    is_v5_model_config,
+    state_keys_indicate_v5,
+    save_merged,
+    save_merged_v5,
     weighted_average,
     slerp,
     task_arithmetic,
     partial_merge,
     check_config_compatibility,
-    save_merged,
     _make_output_filename,
     _format_compat_error,
 )
@@ -138,13 +144,86 @@ def _is_v3_safetensors(safe_path: "Path") -> bool:
 
 
 def _version_label(cfg: dict[str, Any]) -> str:
-    """model_config から v1/v2/v3 ラベルを返す。"""
+    """model_config からバージョンラベルを返す（v5 / v1〜v4）。"""
+    if is_v5_model_config(cfg):
+        return "v5"
     dim = cfg.get("latent_dim")
     if dim is None:
         return "unknown"
     if int(dim) == 32 and _is_v3_config(cfg):
         return "v3 (dim32)"
     return _DIM_TO_VERSION.get(int(dim), f"unknown(dim={dim})")
+
+
+def _adapter_model_keys(adapter_dir: Path) -> list[str]:
+    """アダプタ状態ファイルのテンソルキー一覧を返す（読み不能・不在なら空）。"""
+    safe_path = adapter_dir / "adapter_model.safetensors"
+    bin_path = adapter_dir / "adapter_model.bin"
+    try:
+        if safe_path.is_file():
+            from safetensors import safe_open
+            with safe_open(str(safe_path), framework="pt") as h:
+                return list(h.keys())
+        if bin_path.is_file():
+            state = torch.load(str(bin_path), map_location="cpu", weights_only=True)
+            return list(state.keys()) if isinstance(state, dict) else []
+    except Exception:
+        pass
+    return []
+
+
+def _full_dir_candidates(adapter_dir: Path) -> list[Path]:
+    """_ema / _full のどちらからでも対応する _full フォルダ候補を列挙する。"""
+    p = adapter_dir
+    candidates: list[Path] = []
+    name = p.name
+    if name.endswith("_ema"):
+        candidates.append(p.parent / (name[:-4] + "_full"))
+    if name.endswith("_full"):
+        candidates.append(p)
+    for sib in sorted(p.parent.glob("*_full")):
+        if sib not in candidates:
+            candidates.append(sib)
+    return candidates
+
+
+def _full_dir_model_config(adapter_dir: Path) -> dict[str, Any] | None:
+    """対応する _full フォルダの trainer_state.pt に保存された base model_config を返す。
+
+    lora_train.py の保存契約（trainer_state.pt["model_config"]）に従う。
+    名前に依らずアダプタ目录自身の trainer_state.pt も調べる（_ema / _full の
+    どちらの命名でも、また直接パスを渡された場合でも判定できるようにするため）。
+    見つからなければ None。
+    """
+    candidates: list[Path] = [adapter_dir]
+    candidates.extend(full for full in _full_dir_candidates(adapter_dir) if full != adapter_dir)
+    for full_dir in candidates:
+        ts_path = full_dir / "trainer_state.pt"
+        if not ts_path.is_file():
+            continue
+        try:
+            ts = torch.load(str(ts_path), map_location="cpu", weights_only=True)
+        except Exception:
+            continue
+        if isinstance(ts, dict) and isinstance(ts.get("model_config"), dict):
+            return ts["model_config"]
+    return None
+
+
+def _adapter_is_v5(adapter_dir: Path) -> bool | None:
+    """アダプタが v5 由来かを判定する。True/False は確実、None は判定不能。
+
+    1. _full/trainer_state.pt の model_config（最も確実。学習時の base model 設定）
+    2. adapter 状態ファイルのキーに v5 固有モジュールがあるか
+    （v1〜v4 固有のキー名は無いため、2 で v5 でないと分かっても断定しない → None）
+    """
+    cfg = _full_dir_model_config(adapter_dir)
+    if cfg is not None:
+        return is_v5_model_config(cfg)
+    keys = _adapter_model_keys(adapter_dir)
+    if not keys:
+        return None
+    return True if state_keys_indicate_v5(keys) else None
 
 def _infer_adapter_version(adapter_dir: Path) -> str:
     """
@@ -156,20 +235,16 @@ def _infer_adapter_version(adapter_dir: Path) -> str:
     3. adapter_model.safetensors の in_proj.lora_A shape（dim判定）
     4. adapter_config.json（判定不可のため現状スキップ）
 
-    Returns: "v3 (dim32)" / "v2 (dim32)" / "v1 (dim128)" / "unknown"
+    Returns: "v5" / "v3 (dim32)" / "v2 (dim32)" / "v1 (dim128)" / "unknown"
     """
     p = adapter_dir
 
-    full_candidates: list[Path] = []
-    name = p.name
-    if name.endswith("_ema"):
-        full_name = name[:-4] + "_full"
-        full_candidates.append(p.parent / full_name)
-    if name.endswith("_full"):
-        full_candidates.append(p)
-    for sib in sorted(p.parent.glob("*_full")):
-        if sib not in full_candidates:
-            full_candidates.append(sib)
+    full_candidates: list[Path] = _full_dir_candidates(p)
+
+    # v5対応（v5対応 4/6）: _full の trainer_state.pt に保存された base model_config が最有力
+    base_cfg = _full_dir_model_config(p)
+    if base_cfg is not None and is_v5_model_config(base_cfg):
+        return "v5"
 
     for full_dir in full_candidates:
         ts_path = full_dir / "train_state.json"
@@ -195,6 +270,10 @@ def _infer_adapter_version(adapter_dir: Path) -> str:
             from safetensors import safe_open
             with safe_open(str(safe_path), framework="pt", device="cpu") as h:
                 all_keys = list(h.keys())
+
+            # v5対応（v5対応 4/6）: v5 固有モジュールのキーがあれば v5
+            if state_keys_indicate_v5(all_keys):
+                return "v5"
 
             for mod_pat, ab, axis in _VERSION_KEY_PATTERNS:
                 key = next(
@@ -270,6 +349,24 @@ def _validate_adapter_vs_base(
     base_is_v3 = _is_v3_config(cfg_base)
     base_ver   = _version_label(cfg_base)
 
+    # v5対応（v5対応 4/6）: 世代違い（v5 と v1〜v4）はキー構造が異なるため不可
+    base_v5   = is_v5_model_config(cfg_base)
+    adapter_v5 = _adapter_is_v5(adapter_dir)
+    if adapter_v5 is True and not base_v5:
+        return False, (
+            f"❌ バージョン不一致: {label} は v5 アダプタで、ベースモデルと互換性がありません。\n"
+            f"   ベースモデル: {base_ver}\n"
+            f"   {label}: v5\n"
+            f"   v5 アダプタは v5 ベースモデルと組み合わせてください。"
+        )
+    if base_v5 and adapter_v5 is False:
+        return False, (
+            f"❌ バージョン不一致: {label} は v1〜v4 アダプタで、v5 ベースモデルと互換性がありません。\n"
+            f"   ベースモデル: {base_ver}\n"
+            f"   {label}: v1〜v4\n"
+            f"   v5 アダプタは v5 ベースモデルと組み合わせてください。"
+        )
+
     # --- train_state.json ベースの検証（最も確実） ---
     adapter_info = _get_adapter_version_info_from_train_state(adapter_dir)
     if adapter_info is not None:
@@ -344,6 +441,17 @@ def _validate_adapters_mutual(
     LoRAアダプタ同士のバージョン互換性を検証する（ベースモデルなし）。
     v2/v3 は latent_dim が同じ 32 のため is_v3 フラグで区別する。
     """
+    # v5対応（v5対応 4/6）: 世代違い（v5 と v1〜v4）アダプタ同士のマージは不可
+    v5_a = _adapter_is_v5(adapter_dir_a)
+    v5_b = _adapter_is_v5(adapter_dir_b)
+    if v5_a is not None and v5_b is not None and v5_a != v5_b:
+        return False, (
+            "❌ バージョン不一致: v5 アダプタと v1〜v4 アダプタはマージできません。\n"
+            f"   {label_a}: {'v5' if v5_a else 'v1〜v4'}\n"
+            f"   {label_b}: {'v5' if v5_b else 'v1〜v4'}\n"
+            "   同じ世代のアダプタ同士の組み合わせを使用してください。"
+        )
+
     info_a = _get_adapter_version_info_from_train_state(adapter_dir_a)
     info_b = _get_adapter_version_info_from_train_state(adapter_dir_b)
 
@@ -736,6 +844,10 @@ def run_lora_lora_merge(
         wts_b = _load_adapter_weights(p_b)
         cfg_a = _load_adapter_config(p_a)
 
+        # 部分マージのグループ表をアダプタの世代に応じて選択（v5はv5専用表）
+        if configure_merge_groups_from_keys(list(wts_a.keys()) + list(wts_b.keys())):
+            logs.append("🔧 アダプタ世代: v5（v5 用グループ表を使用）")
+
         # task_arithmetic 用ベースアダプタ
         wts_base: dict[str, torch.Tensor] | None = None
         needs_base = method == "task_arithmetic" or (
@@ -859,9 +971,13 @@ def run_lora_merge(
                 return False, "❌ adapter_scales_b の件数が adapter_dirs_b と一致しません。"
 
         logs.append(f"📂 ベースモデル: {p_base.name}")
-        cfg_base = _load_model_config(p_base)
+        cfg_base, v5_inf_base, v5_te_base = _read_checkpoint_meta(p_base)
         base_ver = _version_label(cfg_base)
         logs.append(f"   バージョン: {base_ver}")
+        # 部分マージ・部分焼き込みのグループ判定をベースモデルの世代に合わせて選択
+        configure_merge_groups(cfg_base)
+        if is_v5_model_config(cfg_base):
+            logs.append("🔧 世代: v5（v5 用グループ表・v5 形式で保存）")
 
         def _load_and_validate(dirs, scales, grp):
             cfgs_out, wts_out = [], []
@@ -959,7 +1075,15 @@ def run_lora_merge(
         out_dir  = Path(output_dir) if output_dir else CHECKPOINTS_DIR / "lora_merged"
         out_path = out_dir / _make_output_filename(method_label, suffix)
         logs.append(f"⏳ 保存中: {out_path} ...")
-        save_merged(merged_weights, cfg_base, out_path)
+        if is_v5_model_config(cfg_base):
+            # v5形式で保存（config_json + text_encoder_config_json、tokenizer/ 同梱）
+            copied = save_merged_v5(
+                merged_weights, cfg_base, v5_inf_base, v5_te_base, out_path, (p_base,)
+            )
+            if copied:
+                logs.append(f"📎 tokenizer/ をコピー: {copied}")
+        else:
+            save_merged(merged_weights, cfg_base, out_path)
         logs.append(f"💾 保存先: {out_path}")
         logs.append(f"📊 総パラメータ数: {sum(int(t.numel()) for t in merged_weights.values()):,}")
         logs.append(f"🏷️  モデルバージョン: {base_ver}")

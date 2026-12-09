@@ -10,17 +10,39 @@ merge.py - Irodori-TTS モデルマージユーティリティ
   - 部分マージ（グループごとに手法を独立選択）
 
 対応形式: _ema.pt / .safetensors（推論用のみ）
+
+v5対応（v5対応 4/6）:
+  - v5 checkpoints（config_json に prefix_dim を持つもの）は v5 専用の部分マージ
+    グループ表（上流 transformer_blocks 構造）で扱う。世代違い同士のマージは拒否。
+  - v5 出力は safetensors に config_json + text_encoder_config_json を埋め込み、
+    tokenizer/ を入力モデルの横へコピーする（契約は irodori_tts.checkpoint と共通）。
 """
 from __future__ import annotations
 
 import json
+import shutil
 import warnings
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
+
+# v5 のチェックポイント形式（config_json / text_encoder_config_json）の契約は
+# irodori_tts.checkpoint を単一の真実の源として使う（v5対応 4/6）。
+from irodori_tts.checkpoint import (
+    INFERENCE_CONFIG_KEYS as V5_INERENCE_CONFIG_KEYS,
+    SAFETENSORS_CONFIG_KEY,
+    SAFETENSORS_TEXT_ENCODER_CONFIG_KEY,
+    build_export_config,
+    build_export_metadata,
+    find_bundled_tokenizer,
+    is_v5_model_config,
+    read_inference_config,
+    read_v5_model_config,
+    split_export_config,
+)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 定数
@@ -30,7 +52,23 @@ BASE_DIR        = Path(__file__).resolve().parent
 CHECKPOINTS_DIR = BASE_DIR / "checkpoints"
 
 # safetensors メタデータキー（convert_checkpoint_to_safetensors.py と統一）
-CONFIG_META_KEY = "config_json"
+CONFIG_META_KEY = SAFETENSORS_CONFIG_KEY
+TEXT_ENCODER_CONFIG_META_KEY = SAFETENSORS_TEXT_ENCODER_CONFIG_KEY
+
+# safetensors ヘッダから除く推論用キー。
+# v5 は checkpoint.INFERENCE_CONFIG_KEYS（config_json に平坦化されて入る）。
+# v1〜v4 の旧 export 形式は max_text_len / fixed_target_latent_steps のみ。
+# どちらの世代のファイルから読んでも model_config 部分だけを取り出すために使う。
+_LEGACY_INERENCE_CONFIG_KEYS = ("max_text_len", "fixed_target_latent_steps")
+_ALL_INERENCE_CONFIG_KEYS = tuple(
+    dict.fromkeys(
+        _LEGACY_INERENCE_CONFIG_KEYS
+        + (
+            "max_text_len", "max_voice_len", "max_style_len", "ref_max_seconds", "sampling",
+        )
+    )
+)
+
 
 # model_config の互換性チェック対象キー（アーキテクチャに影響するもののみ）
 ARCH_CRITICAL_KEYS = {
@@ -48,6 +86,17 @@ ARCH_CRITICAL_KEYS = {
     "speaker_patch_size",
     "timestep_embed_dim",
     "use_caption_condition",
+    # v5 対応追加（v5対応 4/6）: 重みshape・重みの存在に直結するフィールド
+    "prefix_dim",
+    "caption_dim",
+    "caption_layers",
+    "caption_heads",
+    "duration_predictor_mode",
+    "duration_aux_weight",
+    "style_cond_drop_prob",
+    "voice_cond_drop_prob",
+    "text_normalization_map",
+    "tokenizer_config",
 }
 
 # SLERP ゼロベクトル判定閾値
@@ -56,7 +105,7 @@ SLERP_NORM_THRESHOLD = 1e-6
 # Task Arithmetic デフォルトベースモデルパス
 DEFAULT_BASE_PATH = CHECKPOINTS_DIR / "Aratako_Irodori-TTS-500M-v3" / "model.safetensors"
 
-# 部分マージ グループ定義（キープレフィックス）
+# 部分マージ グループ定義（キープレフィックス）— v1〜v4 用（従来通り）
 LAYER_GROUPS: dict[str, list[str]] = {
     "text": [
         "text_encoder.",
@@ -81,6 +130,56 @@ LAYER_GROUPS: dict[str, list[str]] = {
 TEXT_SPECIFIC_SUFFIXES    = (".attention.wk_text", ".attention.wv_text")
 SPEAKER_SPECIFIC_SUFFIXES = (".attention.wk_speaker", ".attention.wv_speaker")
 
+# ── v5 用グループ表（v5対応 4/6）─────────────────────────────────────────────
+# 上流 v5 レイアウト（pretrained_*_backbone / caption・style・prefix 条件系）に対応。
+# 共通部分マージ UI との互換のため text / speaker / diffusion_core / io は同名を維持。
+LAYER_GROUPS_V5: dict[str, list[str]] = {
+    "text_backbone": [
+        "pretrained_text_backbone.",
+    ],
+    "caption": [
+        "pretrained_caption_backbone.",
+        "caption_encoder.",
+        "caption_norm.",
+    ],
+    "style": [
+        "style_encoder.",
+        "style_norm.",
+    ],
+    "text": [
+        "text_encoder.",
+        "text_norm.",
+    ],
+    "speaker": [
+        "speaker_encoder.",
+        "speaker_norm.",
+    ],
+    "prefix": [
+        "prefix_encoder.",
+        "prefix_norm.",
+    ],
+    "diffusion_core": [
+        "blocks.",
+        "cond_module.",
+        "delta_cond_module.",
+    ],
+    "duration": [
+        "duration_predictor.",
+    ],
+    "io": [
+        "in_proj.",
+        "out_norm.",
+        "out_proj.",
+    ],
+}
+
+# v5 JointAttention 内の条件専用キーサフィックス（voice/style は caption 系）
+V5_TEXT_SPECIFIC_SUFFIXES    = (".attention.wk_text", ".attention.wv_text")
+V5_SPEAKER_SPECIFIC_SUFFIXES = (".attention.wk_speaker", ".attention.wv_speaker")
+V5_CAPTION_SPECIFIC_SUFFIXES = (".attention.wk_voice", ".attention.wv_voice")
+V5_STYLE_SPECIFIC_SUFFIXES   = (".attention.wk_style", ".attention.wv_style")
+V5_PREFIX_SPECIFIC_SUFFIXES  = (".attention.wk_latent", ".attention.wv_latent")
+
 # ─────────────────────────────────────────────────────────────────────────────
 # モデルロード
 # ─────────────────────────────────────────────────────────────────────────────
@@ -100,8 +199,17 @@ def _load_weights(path: Path) -> dict[str, torch.Tensor]:
         raise ValueError(f"'model' キーが見つかりません: {path}")
 
 
-def _load_model_config(path: Path) -> dict[str, Any]:
-    """model_config dict を返す。.pt / .safetensors 両対応。"""
+def _read_checkpoint_meta(
+    path: Path,
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+    """チェックポイントから (model_config, 推論設定, text_encoder_config) を読む。
+
+    .pt / .safetensors 両対応、全世代対応。
+    - v5 (.safetensors): config_json に model_config と推論設定が平坦化されているため
+      split_export_config で分離し、text_encoder_config_json を添える。
+    - v5 (.pt): model_config / train_config / text_encoder_config キーから読む。
+    - v1〜v4: model_config のみを返す（推論設定・text_encoder_config は None。従来通り）。
+    """
     if path.suffix == ".safetensors":
         from safetensors import safe_open
         with safe_open(str(path), framework="pt") as f:
@@ -111,15 +219,35 @@ def _load_model_config(path: Path) -> dict[str, Any]:
                 f"safetensors メタデータに '{CONFIG_META_KEY}' が見つかりません: {path}"
             )
         flat = json.loads(meta[CONFIG_META_KEY])
-        # 推論用フィールド（アーキテクチャに無関係）を除去
-        for k in ("max_text_len", "fixed_target_latent_steps"):
+        if is_v5_model_config(flat):
+            # v5: model_config 部分と推論設定を分離（irodori_tts.checkpoint と同じ契約）
+            model_config, inference_config = split_export_config(flat)
+            te_raw = meta.get(TEXT_ENCODER_CONFIG_META_KEY)
+            text_encoder_config = json.loads(te_raw) if te_raw else None
+            return model_config, inference_config, text_encoder_config
+        # v1〜v4: 推論用フィールド（アーキテクチャに無関係）を除去
+        for k in _ALL_INERENCE_CONFIG_KEYS:
             flat.pop(k, None)
-        return flat
+        return flat, None, None
     else:
         ckpt = torch.load(str(path), map_location="cpu", weights_only=True)
         if "model_config" not in ckpt:
             raise ValueError(f"'model_config' キーが見つかりません: {path}")
-        return dict(ckpt["model_config"])
+        model_config = dict(ckpt["model_config"])
+        if is_v5_model_config(model_config):
+            try:
+                inference_config = read_inference_config(ckpt.get("train_config") or {})
+            except Exception:
+                # train_config が推論設定を持つ形で保存されていない場合は既定値にフォールバック
+                inference_config = {}
+            te = ckpt.get("text_encoder_config")
+            return model_config, inference_config, te if isinstance(te, dict) else None
+        return model_config, None, None
+
+
+def _load_model_config(path: Path) -> dict[str, Any]:
+    """model_config dict を返す。.pt / .safetensors 両対応。"""
+    return _read_checkpoint_meta(path)[0]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -151,22 +279,125 @@ def check_config_compatibility(
 # グループ判定
 # ─────────────────────────────────────────────────────────────────────────────
 
+class _GroupRules(NamedTuple):
+    """世代別グループ判定規則（プレフィックス表 + blocks.* 内の専用サフィックス）。"""
+    prefixes: dict[str, list[str]]
+    block_suffixes: tuple[tuple[str, tuple[str, ...]], ...]
+    block_default: str
+    fallback: str
+
+
+_V4_GROUP_RULES = _GroupRules(
+    prefixes=LAYER_GROUPS,
+    block_suffixes=(
+        ("text", TEXT_SPECIFIC_SUFFIXES),
+        ("speaker", SPEAKER_SPECIFIC_SUFFIXES),
+    ),
+    block_default="diffusion_core",
+    fallback="io",
+)
+
+# v5 対応（v5対応 4/6）: 世代別規則
+_V5_GROUP_RULES = _GroupRules(
+    prefixes=LAYER_GROUPS_V5,
+    block_suffixes=(
+        ("text", V5_TEXT_SPECIFIC_SUFFIXES),
+        ("speaker", V5_SPEAKER_SPECIFIC_SUFFIXES),
+        ("caption", V5_CAPTION_SPECIFIC_SUFFIXES),
+        ("style", V5_STYLE_SPECIFIC_SUFFIXES),
+        ("prefix", V5_PREFIX_SPECIFIC_SUFFIXES),
+    ),
+    block_default="diffusion_core",
+    fallback="io",
+)
+
+# 有効規則。configure_merge_groups() がモデル設定で選択する。
+# 既定は v1〜v4 規則（v1〜v4 の挙動は従来と完全に同一）。
+_ACTIVE_GROUP_RULES: _GroupRules = _V4_GROUP_RULES
+
+
+def configure_merge_groups(model_config: dict[str, Any] | None) -> dict[str, list[str]]:
+    """model_config から部分マージのグループ表を選択し、有効な表を返す。
+
+    config_json に prefix_dim を含むモデルは v5（LAYER_GROUPS_V5）、
+    それ以外は v1〜v4（LAYER_GROUPS、従来通り）。
+    """
+    global _ACTIVE_GROUP_RULES
+    _ACTIVE_GROUP_RULES = (
+        _V5_GROUP_RULES if is_v5_model_config(model_config) else _V4_GROUP_RULES
+    )
+    return dict(_ACTIVE_GROUP_RULES.prefixes)
+
+
+def active_layer_groups() -> dict[str, list[str]]:
+    """現在有効な部分マージ グループ表を返す。"""
+    return dict(_ACTIVE_GROUP_RULES.prefixes)
+
+
+# v5 固有の state_dict / LoRAアダプタ キー（v1〜v4 には存在しない）。
+# 注意: pretrained_text_backbone / caption_encoder / delta_cond_module は
+# v4.1 フォーク拡張にも存在するため判別に使えない。
+V5_STATE_KEY_MARKERS = (
+    ".wk_voice.", ".wv_voice.", ".wk_style.", ".wv_style.", ".wk_latent.", ".wv_latent.",
+    "prefix_encoder.", "prefix_norm.",
+    "pretrained_caption_backbone.", "style_encoder.", "style_norm.",
+)
+
+
+def state_keys_indicate_v5(keys: Any) -> bool:
+    """state_dict / adapter のキー列から v5 モデル由来かを判定する。"""
+    for key in keys:
+        for marker in V5_STATE_KEY_MARKERS:
+            if marker in key:
+                return True
+    return False
+
+
+def configure_merge_groups_from_keys(keys: Any) -> bool:
+    """モデル設定を読めない処理（アダプタのみ等）で、キーからグループ表を選択する。
+
+    Returns: v5 表が選択されたか。
+    """
+    global _ACTIVE_GROUP_RULES
+    v5 = state_keys_indicate_v5(keys)
+    _ACTIVE_GROUP_RULES = _V5_GROUP_RULES if v5 else _V4_GROUP_RULES
+    return v5
+
+
 def _key_group(key: str) -> str:
-    """state_dict キーがどのグループに属するかを返す。"""
-    # blocks.* 内のテキスト専用 / 話者専用キーはグループを細分化
+    """state_dict キーがどのグループに属するかを返す（有効世代の規則に従う）。"""
+    return _key_group_for(key, _ACTIVE_GROUP_RULES)
+
+
+def _module_path_for_grouping(key: str) -> str:
+    """state_dict キーからテンソル接尾辞（.weight/.bias）を取り除いたモジュールパス。
+
+    blocks.* 内の条件専用サフィックス判定に使う。
+    （旧実装は .weight 付きキーに対しサフィックス一致が一度も成立していなかったため、
+     2.35 で判定を修正した。v4 の部分マージでも blocks.* 内の text/speaker 分担が
+     文書通りの挙動で実際に効くようになる。）
+    """
+    for sfx in (".weight", ".bias"):
+        if key.endswith(sfx):
+            return key[: -len(sfx)]
+    return key
+
+
+def _key_group_for(key: str, rules: _GroupRules) -> str:
+    """指定規則で state_dict キーがどのグループに属するかを返す。"""
+    # blocks.* 内の条件専用キー（text/speaker、v5ではcaption/style/prefix）はグループを細分化
     if key.startswith("blocks."):
-        for sfx in TEXT_SPECIFIC_SUFFIXES:
-            if key.endswith(sfx):
-                return "text"
-        for sfx in SPEAKER_SPECIFIC_SUFFIXES:
-            if key.endswith(sfx):
-                return "speaker"
-        return "diffusion_core"
-    for group, prefixes in LAYER_GROUPS.items():
+        module_path = _module_path_for_grouping(key)
+        for group, suffixes in rules.block_suffixes:
+            for sfx in suffixes:
+                if module_path.endswith(sfx):
+                    return group
+        return rules.block_default
+    for group, prefixes in rules.prefixes.items():
         for pfx in prefixes:
             if key.startswith(pfx):
                 return group
-    return "io"  # フォールバック
+    return rules.fallback  # フォールバック
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -387,7 +618,7 @@ def save_merged(
     model_config: dict[str, Any],
     output_path: Path,
 ) -> None:
-    """マージ済み重みを保存する。.pt / .safetensors 自動判定。"""
+    """マージ済み重みを保存する（v1〜v4 形式）。.pt / .safetensors 自動判定。"""
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     # contiguous 化
@@ -403,6 +634,60 @@ def save_merged(
             "model_config": model_config,
         }
         torch.save(payload, str(output_path))
+
+
+def save_merged_v5(
+    weights: dict[str, torch.Tensor],
+    model_config: dict[str, Any],
+    inference_config: dict[str, Any] | None,
+    text_encoder_config: dict[str, Any] | None,
+    output_path: Path,
+    tokenizer_source_paths: tuple[Path, ...] = (),
+) -> Path | None:
+    """v5 マージ済み重みを保存する（契約は irodori_tts.checkpoint と共通）。
+
+    - .safetensors: ヘッダに config_json（ModelConfig 全フィールド + 推論設定）と
+      text_encoder_config_json を埋め込む。
+    - .pt: 学習チェックポイント形式（model / model_config / text_encoder_config）。
+    - tokenizer_source_paths のいずれかの横に tokenizer/ がある場合、
+      出力の横へコピーする（上流 export と同じ「自分のファイルに付随するもののみ」規則）。
+
+    Returns:
+        tokenizer をコピーした場合そのコピー先（しなかった場合 None）。
+    """
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # contiguous 化
+    weights = {k: v.contiguous() for k, v in weights.items()}
+
+    if output_path.suffix == ".safetensors":
+        from safetensors.torch import save_file
+        cfg = read_v5_model_config(model_config)
+        flat_config = build_export_config(cfg, inference_config or {})
+        metadata = build_export_metadata(flat_config, text_encoder_config)
+        save_file(weights, str(output_path), metadata=metadata)
+    else:
+        payload = {
+            "model": weights,
+            "model_config": model_config,
+        }
+        if text_encoder_config is not None:
+            payload["text_encoder_config"] = text_encoder_config
+        torch.save(payload, str(output_path))
+
+    # 入力モデルに同梱されていた tokenizer/ を出力の横へコピー
+    copied: Path | None = None
+    target = output_path.parent / "tokenizer"
+    for source_path in tokenizer_source_paths:
+        source = find_bundled_tokenizer(source_path, search_parent_dir=False)
+        if source is None:
+            continue
+        if target.resolve() == source.resolve():
+            continue
+        shutil.copytree(source, target, dirs_exist_ok=True)
+        copied = target
+        break
+    return copied
 
 
 def _make_output_filename(method_name: str, suffix: str) -> str:
@@ -504,8 +789,14 @@ def run_merge(
             logs.append(f"📂 LoRAベース: {p_base.name}")
             logs.append(f"📂 LoRAドナー: {p_donor.name}")
 
-            cfg_base  = _load_model_config(p_base)
-            cfg_donor = _load_model_config(p_donor)
+            cfg_base, v5_inf_base, v5_te_base = _read_checkpoint_meta(p_base)
+            cfg_donor = _read_checkpoint_meta(p_donor)[0]
+            if is_v5_model_config(cfg_base) != is_v5_model_config(cfg_donor):
+                return False, (
+                    "❌ モデルバージョン互換性エラー（LoRA注入）: v5 と v1〜v4 の混在のためマージ不可\n"
+                    "   同じ世代のモデル同士を選択してください。"
+                )
+            configure_merge_groups(cfg_base)
             ok, mismatches = check_config_compatibility(cfg_base, cfg_donor, "ベース", "ドナー")
             if not ok:
                 msg = _format_compat_error(mismatches, cfg_base, cfg_donor, "ベース", "ドナー", "LoRA注入")
@@ -513,14 +804,22 @@ def run_merge(
 
             w_base  = _load_weights(p_base)
             w_donor = _load_weights(p_donor)
-            target_groups = lora_target_groups or list(LAYER_GROUPS.keys())
+            target_groups = lora_target_groups or list(active_layer_groups().keys())
             weights = lora_inject(w_base, w_donor, lora_scale, target_groups)
             model_config = cfg_base
 
             suffix = ".safetensors" if output_format == "safetensors" else ".pt"
             out_dir = Path(output_dir) if output_dir else CHECKPOINTS_DIR / "merged"
             out_path = out_dir / _make_output_filename("lora_inject", suffix)
-            save_merged(weights, model_config, out_path)
+            if is_v5_model_config(cfg_base):
+                copied = save_merged_v5(
+                    weights, model_config, v5_inf_base, v5_te_base, out_path,
+                    (p_base, p_donor),
+                )
+                if copied:
+                    logs.append(f"📎 tokenizer/ をコピー: {copied}")
+            else:
+                save_merged(weights, model_config, out_path)
             logs.append(f"✅ LoRA注入完了 → {out_path}")
             return True, "\n".join(logs)
 
@@ -529,8 +828,23 @@ def run_merge(
         logs.append(f"📂 モデルB: {p_b.name}")
 
         # model_config 読み込みと互換性チェック
-        cfg_a = _load_model_config(p_a)
-        cfg_b = _load_model_config(p_b)
+        cfg_a, v5_inf_a, v5_te_a = _read_checkpoint_meta(p_a)
+        cfg_b, _, v5_te_b = _read_checkpoint_meta(p_b)
+
+        # v5対応（v5対応 4/6）: v5 と v1〜v4 は重みキー構造が異なるため世代違いマージ不可
+        is_v5 = is_v5_model_config(cfg_a)
+        if is_v5 != is_v5_model_config(cfg_b):
+            return False, (
+                "❌ モデルバージョン互換性エラー: v5 と v1〜v4 の混在のためマージ不可\n"
+                "   同じ世代のモデル同士を選択してください。"
+            )
+        # 部分マージのグループ表を世代に応じて選択（v1〜v4 は従来通りの表）
+        configure_merge_groups(cfg_a)
+        if is_v5:
+            logs.append("🔧 モデル世代: v5（v5 用グループ表を使用）")
+            if v5_te_a and v5_te_b and v5_te_a != v5_te_b:
+                logs.append("⚠️ text_encoder_config がモデルA・B で異なります。モデルA の設定を保存します。")
+
         ok, mismatches = check_config_compatibility(cfg_a, cfg_b, "モデルA", "モデルB")
         if not ok:
             msg = _format_compat_error(mismatches, cfg_a, cfg_b, "モデルA", "モデルB")
@@ -614,7 +928,14 @@ def run_merge(
         suffix = ".safetensors" if output_format == "safetensors" else ".pt"
         out_dir = Path(output_dir) if output_dir else CHECKPOINTS_DIR / "merged"
         out_path = out_dir / _make_output_filename(method_label, suffix)
-        save_merged(weights, cfg_a, out_path)
+        if is_v5:
+            copied = save_merged_v5(
+                weights, cfg_a, v5_inf_a, v5_te_a, out_path, (p_a, p_b)
+            )
+            if copied:
+                logs.append(f"📎 tokenizer/ をコピー: {copied}")
+        else:
+            save_merged(weights, cfg_a, out_path)
 
         total_params = sum(int(t.numel()) for t in weights.values())
         logs.append(f"💾 保存先: {out_path}")
