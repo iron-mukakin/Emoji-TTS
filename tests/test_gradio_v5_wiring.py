@@ -465,8 +465,10 @@ class GradioTrainV5Tests(unittest.TestCase):
                 written = yaml.safe_load((configs_dir / "_train_tmp.yaml").read_text(encoding="utf-8"))
             finally:
                 ga.CONFIGS_DIR, ga.LOGS_DIR = orig
-            # model は checkpoint の v5 記述（推論設定は分離済み）
-            self.assertEqual(written["model"], _V5_MODEL_SECTION)
+            # model は checkpoint の v5 記述（推論設定は分離済み）。
+            # フル学習（train_mode='rf' 既定）では上流検証が use_duration_predictor=false を
+            # 要求するため、推論 checkpoint の DP 記述は false に落とす（init で破棄監査）。
+            self.assertEqual(written["model"], {**_V5_MODEL_SECTION, "use_duration_predictor": False})
             # レガシー config の train キーは使わず、v5 キーのみで UI 上書き
             self.assertNotIn("max_latent_steps", written["train"])
             self.assertEqual(written["train"]["batch_size"], 1)
@@ -483,15 +485,16 @@ class GradioTrainV5Tests(unittest.TestCase):
     }
 
     def _write_v5_train_ckpt_pt(self, tmp: Path) -> Path:
-        """v5 学習 checkpoint（.pt）の最小ペイロード（model_config / train_config）。"""
+        """v5 学習 checkpoint（.pt）の最小ペイロード（DP あり / duration_only 継続の形）。"""
         import torch
 
         path = tmp / "checkpoint_final.pt"
         torch.save({
-            "model_config": dict(_V5_MODEL_SECTION),
+            "model_config": {**_V5_MODEL_SECTION, "use_duration_predictor": True},
             "model": {"dummy": torch.zeros(1)},
             "train_config": {"sampling": dict(self._V5_SAMPLING_STATE),
                              "length_repeat": None, "batch_size": 1,
+                             "train_mode": "duration_only",
                              **self._V5_LOADER_STATE},
             "step": 3,
         }, str(path))
@@ -504,6 +507,7 @@ class GradioTrainV5Tests(unittest.TestCase):
         self.assertIsNotNone(state)
         self.assertEqual(state["sampling"], self._V5_SAMPLING_STATE)
         self.assertIsNone(state["train"]["length_repeat"])
+        self.assertEqual(state["train"]["train_mode"], "duration_only")
         for key, value in self._V5_LOADER_STATE.items():
             self.assertEqual(state["train"][key], value)
         # 一致不要な batch_size は写さない（UI 値のまま）
@@ -538,6 +542,8 @@ class GradioTrainV5Tests(unittest.TestCase):
                 written = yaml.safe_load((configs_dir / "_train_tmp.yaml").read_text(encoding="utf-8"))
             finally:
                 ga.CONFIGS_DIR, ga.LOGS_DIR = orig
+            # .pt resume はモデル構成も checkpoint に揃う（strict load するため）
+            self.assertEqual(written["model"], {**_V5_MODEL_SECTION, "use_duration_predictor": True})
             # 上流 restore_resume_state は checkpoint の sampling/length_repeat との一致を
             # 要求するため、tmp config は checkpoint 側の値でミラーされている必要がある
             self.assertEqual(written["sampling"], self._V5_SAMPLING_STATE)
@@ -546,7 +552,39 @@ class GradioTrainV5Tests(unittest.TestCase):
             # UI 値（num_workers=0）より checkpoint 値が優先されなければならない。
             for key, value in self._V5_LOADER_STATE.items():
                 self.assertEqual(written["train"][key], value)
+            # train_mode も継続対象の checkpoint 側に合わせる（DP 検証と直結）
+            self.assertEqual(written["train"]["train_mode"], "duration_only")
             self.assertIn("--resume", cmd_str)
+
+    def test_start_train_v5_resume_pt_keeps_dp_model_from_checkpoint(self):
+        # resume .pt（DP あり）のときは model を checkpoint 記述のまま保ち、
+        # train_mode ミラーと組み合わせて duration_only 継続の検証を成立させる
+        import yaml
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ckpt = self._write_v5_train_ckpt_pt(tmp_path)
+            legacy_cfg = tmp_path / "legacy.yaml"
+            legacy_cfg.write_text("model:\n  text_heads: 8\n", encoding="utf-8")
+            configs_dir = tmp_path / "configs"
+            logs_dir = tmp_path / "logs"
+            ga = self.gradio_app
+            ui_args = _ui_cfg_values("m.jsonl", str(tmp_path / "out"))
+            orig = (ga.CONFIGS_DIR, ga.LOGS_DIR)
+            ga.CONFIGS_DIR, ga.LOGS_DIR = configs_dir, logs_dir
+            try:
+                with unittest.mock.patch.object(ga.subprocess, "Popen", _FakePopen):
+                    _status, _cmd = ga._start_train(
+                        "m.jsonl", str(tmp_path / "out"), str(legacy_cfg),
+                        False, 10, 0.0, False, 0.999,
+                        True, str(ckpt), "EMAのみ", 1, "sdpa",
+                        *ui_args,
+                    )
+                written = yaml.safe_load((configs_dir / "_train_tmp.yaml").read_text(encoding="utf-8"))
+            finally:
+                ga.CONFIGS_DIR, ga.LOGS_DIR = orig
+            self.assertIs(written["model"]["use_duration_predictor"], True)
+            self.assertEqual(written["train"]["train_mode"], "duration_only")
 
 
 if __name__ == "__main__":

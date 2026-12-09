@@ -1692,6 +1692,7 @@ def _read_v5_resume_train_state(checkpoint_path: str) -> dict | None:
 
     上流 restore_resume_state は checkpoint に保存された sampling・length_repeat と
     現在の設定の一致を要求するため、GUI が生成する config にも同じ値を書いておく。
+    train_mode も checkpoint の学習継続（use_duration_predictor の検証と直結する）に必要。
     dataloader の状態（rank_states）は保存時の worker 構成でないと StatefulDataLoader の
     load_state_dict が AssertionError になるため、num_workers 等の dataloader 設定も写す。
     戻り値: {"sampling": dict, "train": dict}（少なくとも片方を含む）。
@@ -1711,6 +1712,8 @@ def _read_v5_resume_train_state(checkpoint_path: str) -> dict | None:
     train_state = {}
     if "length_repeat" in train_config:
         train_state["length_repeat"] = train_config["length_repeat"]
+    if "train_mode" in train_config:
+        train_state["train_mode"] = train_config["train_mode"]
     for key in ("num_workers", "dataloader_persistent_workers",
                 "dataloader_prefetch_factor", "dataloader_cuda_prefetch"):
         if key in train_config:
@@ -1837,8 +1840,21 @@ def _start_train(
         ui_train = {k: v for k, v in cfg_data.get("train", {}).items() if k in _v5_train_keys}
         base_cfg["train"] = {**base_cfg.get("train", {}), **ui_train}
         is_v5_run = True
+        # .pt の resume はモデル構成が checkpoint で決まる（上流は checkpoint の model を
+        # strict=True で load するため、model セクションも checkpoint 記述に揃える）。
+        if v5_model_from_ckpt is not None \
+                and Path(str(resume_checkpoint).strip()).suffix.lower() == ".pt":
+            base_cfg["model"] = v5_model_from_ckpt
     elif v5_model_from_ckpt is not None:
-        base_cfg["model"] = v5_model_from_ckpt
+        model_section = dict(v5_model_from_ckpt)
+        # 上流の検証はフル学習 train_mode='rf'（本タブの既定）で use_duration_predictor=false を
+        # 要求する。推論 checkpoint（.safetensors）の model config は DP を持つため false に
+        # 落とす（init-checkpoint でのDP重みは initialization_audit に discarded として記録され破棄）。
+        # .pt の resume は checkpoint 側の train_config（train_mode 含む）を後段でミラーするため、
+        # duration_only 継続なども model 記述のまま成立させる。
+        if not (resume_enabled and Path(str(resume_checkpoint).strip()).suffix.lower() == ".pt"):
+            model_section["use_duration_predictor"] = False
+        base_cfg["model"] = model_section
         # 選ばれた config ファイルがレガシー世代のときはその train セクションに
         # v5 に無いキーが含まれるため使わず、v5 キーに限定した UI 値のみを使う。
         from dataclasses import fields as _dc_fields
