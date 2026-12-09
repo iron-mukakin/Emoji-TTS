@@ -1410,8 +1410,10 @@ def _build_manifest_command(
     ]
     if mode == "model_v5":
         # v5: v5コアcodec + voice_captions/style_captions 列（Dataset作成タブの v5 出力と同名）
-        # caption_col欄は v5では caption列指定に使用: 空=標準列名, "voice列,style列"=個別指定,
-        # 1語のみ=voice列のみ使用（style captionなし）
+        # caption_col欄は v5では caption列指定に使用: 空=標準列名（メタデータに存在する物のみ渡す）,
+        # "voice列,style列"=個別指定, 1語のみ=voice列のみ使用（style captionなし）
+        # 上流契約（irodori_tts/dataset.py）では caption列は任意（列無し=条件無しで学習）。
+        # 標準列が無いのに渡すと「列が見つからない」で止まるため、無い列は渡さない。
         cmd += ["--mode", "model_v5"]
         spk = _s(speaker_col)
         if spk:
@@ -1425,8 +1427,13 @@ def _build_manifest_command(
             elif len(parts) == 1:
                 cmd += ["--voice-caption-column", parts[0]]
         else:
-            cmd += ["--voice-caption-column", "voice_captions",
-                    "--style-caption-column", "style_captions"]
+            # 標準列名: ローカルメタデータを読める場合は存在する列だけ渡す。
+            # 読めない場合（HFデータセット等）は従来どおり両方渡す（後段の列検証に委ねる）。
+            headers = set(_read_csv_headers(ds_path)) if ds_path else set()
+            for flag, col in (("--voice-caption-column", "voice_captions"),
+                              ("--style-caption-column", "style_captions")):
+                if not headers or col in headers:
+                    cmd += [flag, col]
     elif mode == "voice_design":
         cap = _s(caption_col)
         if cap:
@@ -1463,20 +1470,20 @@ def _validate_local_meta_columns(
     # audiofolder は読み込み時に file_name 列を audio 列へリネームする
     mapped = {("audio" if h == "file_name" else h) for h in headers}
     problems = []
-    for label, col in (("話者ID", speaker_col), ("Caption", caption_col)):
-        col = str(col or "").strip()
+    # model_v5 の Caption欄は「voice列,style列」形式（2列指定）をサポートするため分割して検証する
+    cap_raw = str(caption_col or "").strip()
+    if str(prepare_mode or "").strip().lower() == "model_v5":
+        cap_cols = [c.strip() for c in cap_raw.split(",") if c.strip()]
+    else:
+        cap_cols = [cap_raw]
+    checks = [("話者ID", str(speaker_col or "").strip())]
+    checks += [("Caption", c) for c in cap_cols]
+    for label, col in checks:
         if col and col not in mapped:
             problems.append(f"{label}列 '{col}' がメタデータに存在しません")
-    if str(prepare_mode or "").strip().lower() == "model_v5" and not str(caption_col or "").strip():
-        # model_v5 は標準列名 voice_captions/style_captions を使う（省略時はデフォルト指定）
-        missing = [c for c in ("voice_captions", "style_captions") if c not in mapped]
-        if missing:
-            problems.append(
-                f"v5 caption列 {missing} がメタデータに存在しません。"
-                "🎙️ Dataset作成タブで対象モデルバージョン=v5として作成するか、"
-                "CSVへ列を追加してください。"
-                "列名が異なる場合は列名設定のCaption欄に「voice列,style列」形式で指定できます。"
-            )
+    # model_v5 の標準 caption列（voice_captions/style_captions）は任意:
+    # 上流契約（irodori_tts/dataset.py）では列無し=条件無しでの学習であり、
+    # コマンド生成側で存在する列のみ渡すためここでは要求しない。
     if not problems:
         return None
     return (
@@ -4828,7 +4835,8 @@ def build_ui() -> gr.Blocks:
                     if is_v5:
                         status = (
                             "model_v5: speaker列は任意 / v5 caption列は標準列名 voice_captions,style_captions "
-                            "（列名が異なる場合はCaption欄に「voice列,style列」形式で指定） / codec dim32 (v5/v5.1)"
+                            "（列名が異なる場合はCaption欄に「voice列,style列」形式で指定。"
+                            "列が無い場合はcaption無し（条件無し）で学習します） / codec dim32 (v5/v5.1)"
                         )
                     elif is_v4:
                         status = "model_v4: speaker/caption列は任意（メタデータにある列は自動補完） / codec dim32 (v4/v4.1推奨)"

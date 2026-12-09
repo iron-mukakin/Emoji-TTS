@@ -11,12 +11,13 @@ from pathlib import Path
 _HAS_GRADIO = importlib.util.find_spec("gradio") is not None
 
 
-def _pm_command(prepare_mode, caption_col="", speaker_col=""):
+def _pm_command(prepare_mode, caption_col="", speaker_col="",
+                dataset="my_dataset/metadata.csv", data_source="local_csv"):
     import gradio_app
 
     return gradio_app._build_manifest_command(
-        "local_csv",
-        "my_dataset/metadata.csv",
+        data_source,
+        dataset,
         "train",
         prepare_mode,
         "audio", "text", speaker_col, caption_col,
@@ -88,13 +89,47 @@ class GradioV5WiringTests(unittest.TestCase):
     # --- PMタブ: prepare_manifest コマンド生成 -------------------------------------------
 
     def test_model_v5_command_uses_default_caption_columns(self):
-        cmd = _pm_command("model_v5")
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "metadata.csv"
+            csv_path.write_text(
+                "file_name,text,speaker,voice_captions,style_captions\n"
+                "a.wav,いう,SPK,,\n",
+                encoding="utf-8",
+            )
+            cmd = _pm_command("model_v5", dataset=str(csv_path))
         self.assertIn("--mode", cmd)
         self.assertIn("model_v5", cmd)
         i = cmd.index("--voice-caption-column")
         self.assertEqual(cmd[i + 1], "voice_captions")
         i = cmd.index("--style-caption-column")
         self.assertEqual(cmd[i + 1], "style_captions")
+
+    def test_model_v5_missing_caption_columns_are_omitted(self):
+        # v5契約では caption列は任意（列無し=条件無しで学習）。
+        # 標準列が存在しないメタデータでは caption列フラグを渡さない。
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "metadata.csv"
+            csv_path.write_text("file_name,text,speaker\na.wav,いう,SPK\n", encoding="utf-8")
+            cmd = _pm_command("model_v5", dataset=str(csv_path))
+        self.assertIn("--mode", cmd)
+        self.assertNotIn("--voice-caption-column", cmd)
+        self.assertNotIn("--style-caption-column", cmd)
+
+    def test_model_v5_partial_caption_columns_only_present_passed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "metadata.csv"
+            csv_path.write_text(
+                "file_name,text,voice_captions\na.wav,いう,\n", encoding="utf-8",
+            )
+            cmd = _pm_command("model_v5", dataset=str(csv_path))
+        self.assertIn("--voice-caption-column", cmd)
+        self.assertNotIn("--style-caption-column", cmd)
+
+    def test_model_v5_hf_source_keeps_default_caption_columns(self):
+        # HFデータセットは列を事前確認できないため従来どおり標準列名を渡す（後段検証に委ねる）
+        cmd = _pm_command("model_v5", dataset="myorg/my_ds", data_source="hf")
+        self.assertIn("--voice-caption-column", cmd)
+        self.assertIn("--style-caption-column", cmd)
 
     def test_model_v5_custom_column_names(self):
         cmd = _pm_command("model_v5", caption_col="vc,sc", speaker_col="spk")
@@ -124,15 +159,40 @@ class GradioV5WiringTests(unittest.TestCase):
 
     # --- PMタブ: 列名の事前検証 ----------------------------------------------------------
 
-    def test_validate_local_meta_columns_v5_missing(self):
+    def test_validate_local_meta_columns_v5_missing_not_required(self):
+        # v5契約では caption列は任意。標準列が無くても起動を妨げない。
         with tempfile.TemporaryDirectory() as tmp:
             csv_path = Path(tmp) / "metadata.csv"
             csv_path.write_text("file_name,text,speaker\na.wav,いう,SPK\n", encoding="utf-8")
             error = self.gradio_app._validate_local_meta_columns(
                 "local_csv", str(csv_path), "speaker", "", prepare_mode="model_v5"
             )
+        self.assertIsNone(error)
+
+    def test_validate_local_meta_columns_v5_comma_format_accepted(self):
+        # 案内されている「voice列,style列」形式は 2列として検証する（連結名で誤検出しない）。
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "metadata.csv"
+            csv_path.write_text(
+                "file_name,text,voice_captions,style_captions\na.wav,いう,[\"a\"],[\"b\"]\n",
+                encoding="utf-8",
+            )
+            error = self.gradio_app._validate_local_meta_columns(
+                "local_csv", str(csv_path), "", "voice_captions,style_captions",
+                prepare_mode="model_v5",
+            )
+        self.assertIsNone(error)
+
+    def test_validate_local_meta_columns_v5_explicit_bad_column_still_flagged(self):
+        # 明示指定した caption列 が存在しない場合は従来どおり起動前に警告する。
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "metadata.csv"
+            csv_path.write_text("file_name,text,speaker\na.wav,いう,SPK\n", encoding="utf-8")
+            error = self.gradio_app._validate_local_meta_columns(
+                "local_csv", str(csv_path), "speaker", "vc,sc", prepare_mode="model_v5"
+            )
         self.assertIsNotNone(error)
-        self.assertIn("voice_captions", error)
+        self.assertIn("vc", error)
 
     def test_validate_local_meta_columns_v5_present_passes(self):
         with tempfile.TemporaryDirectory() as tmp:
