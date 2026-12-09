@@ -6,12 +6,14 @@ import json
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from time import perf_counter
 
 import torch
 
 from irodori_tts.config import ModelConfig, TrainConfig
 from irodori_tts.optim import current_lr, current_pretrained_text_encoder_lr
 from irodori_tts.progress import TrainProgress
+from irodori_tts.training import resource_logging
 from irodori_tts.training.checkpoints import (
     CheckpointRetention,
     final_checkpoint_path,
@@ -182,6 +184,16 @@ class Trainer:
         )
         self._cumulative_target_frames = torch.zeros((), device=device, dtype=torch.float64)
         self._cumulative_target_frames.fill_(start.cumulative_target_frames)
+        # Step-time diagnostics (see irodori_tts.training.resource_logging). Loader
+        # waiting is accumulated per optimizer step; the forward/backward/optimizer
+        # split is sampled with a device sync only on the step that gets logged.
+        self._diag_data_wait = 0.0
+        self._diag_window_steps = 0
+        self._diag_last_step_end: float | None = None
+        self._diag_probe = False
+        self._diag_fwd = 0.0
+        self._diag_bwd = 0.0
+        self._diag_opt = 0.0
 
     @property
     def _validation_enabled(self) -> bool:
@@ -198,6 +210,7 @@ class Trainer:
             # Ensure the very first optimizer step uses warmup-scaled LR.
             self.scheduler.step()
         self.optimizer.zero_grad(set_to_none=True)
+        self._log_resources("start")
 
         # A restored loader continues its epoch: the sampler already holds that epoch's
         # order, and the batch count goes on from the stored position.
@@ -212,6 +225,7 @@ class Trainer:
             self.epoch = next_sampler_epoch = self.sampler_epoch + 1
             for raw_epoch_step, batch in enumerate(self.train_batches, start=1):
                 self.epoch_step = raw_epoch_step + epoch_step_offset
+                self._diag_before_batch()
                 if not self._micro_step(batch):
                     continue
                 step_values = self._optimizer_step()
@@ -229,6 +243,7 @@ class Trainer:
         if self._validation_enabled and self.step % train_cfg.valid_every != 0:
             self._validate("valid final step")
         self._save_final_checkpoint()
+        self._log_resources("final")
 
     def _micro_step(self, batch: dict) -> bool:
         """Forward and backward of one micro-batch. Returns whether it completes the
@@ -241,8 +256,18 @@ class Trainer:
             self.model.no_sync() if self.dist_ctx.distributed and not should_step else nullcontext()
         )
         with sync_context:
+            if self._diag_probe:
+                self._sync_device()
+                t_forward = perf_counter()
             out = training_step(self.model, batch, self.step_ctx)
+            if self._diag_probe:
+                self._sync_device()
+                t_after_forward = perf_counter()
+                self._diag_fwd += t_after_forward - t_forward
             (out.loss / float(self.accum_steps)).backward()
+            if self._diag_probe:
+                self._sync_device()
+                self._diag_bwd += perf_counter() - t_after_forward
         self._accumulator.add(out)
 
         self._condition_usage_totals += condition_usage_totals(out.batch)
@@ -256,13 +281,21 @@ class Trainer:
         """Clip, step the optimizer and the scheduler, and count the step. Returns the
         accumulated values of the step."""
         step_values = self._accumulator.take(self.accum_steps)
+        if self._diag_probe:
+            self._sync_device()
+            t_optimizer = perf_counter()
         torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.train_cfg.grad_clip_norm)
         self.optimizer.step()
         self.optimizer.zero_grad(set_to_none=True)
         if self.scheduler is not None:
             self.scheduler.step()
+        if self._diag_probe:
+            self._sync_device()
+            self._diag_opt = perf_counter() - t_optimizer
         self.step += 1
+        self._diag_window_steps += 1
         self.progress.update(self.step)
+        self._diag_last_step_end = perf_counter()
         return step_values
 
     def _log_step(self, step_values: _StepValues) -> None:
@@ -314,8 +347,60 @@ class Trainer:
             return
         self.progress.write(train_log_line(report, ctx))
         self.progress.write("sampling=" + json.dumps(sampling_metrics))
+        self._write_resource_diagnostics()
         if self.wandb_run is not None:
             self.wandb_run.log(train_wandb_metrics(report, sampling_metrics, ctx), step=self.step)
+
+    def _sync_device(self) -> None:
+        if self.step_ctx.device.type == "cuda":
+            torch.cuda.synchronize(self.step_ctx.device)
+
+    def _diag_before_batch(self) -> None:
+        """Account for the time the loader kept this rank from starting the step, and
+        arm the phase timing when the next optimizer step is the one being logged."""
+        now = perf_counter()
+        if self._diag_last_step_end is not None:
+            self._diag_data_wait += now - self._diag_last_step_end
+            self._diag_last_step_end = None
+        self._diag_probe = (self.step + 1) % max(1, int(self.train_cfg.log_every)) == 0
+
+    def _write_resource_diagnostics(self) -> None:
+        """The log_every resources/timings pair (main process only). The resources line
+        shows whole-device VRAM versus this process's footprint; the timings line gives
+        the loader wait per step and, for the step just logged, the split between
+        forward, backward and the optimizer."""
+        self.progress.write(
+            resource_logging.resources_line(self.step_ctx.device, f"step={self.step}")
+        )
+        steps = max(1, self._diag_window_steps)
+        self.progress.write(
+            f"timings step={self.step}: wait_batch_avg={self._diag_data_wait / steps:.2f}s"
+            f" over {steps} step(s)"
+            f" | last_step forward={self._diag_fwd:.2f}s backward={self._diag_bwd:.2f}s"
+            f" optimizer={self._diag_opt:.2f}s"
+        )
+        self._diag_data_wait = 0.0
+        self._diag_window_steps = 0
+        self._diag_fwd = 0.0
+        self._diag_bwd = 0.0
+        self._diag_opt = 0.0
+
+    def _log_resources(self, phase: str) -> None:
+        """Model size, effective batch and a resource snapshot, at the start and end of
+        the run. ``device_used`` at ``start`` already includes everything else the
+        machine holds on the GPU: on Windows a small ``device_free`` there predicts the
+        system-memory fallback that makes every step slow."""
+        if not self.dist_ctx.is_main_process:
+            return
+        total, trainable = resource_logging.param_counts(self.model)
+        self.progress.write(
+            f"resources {phase}: params total={resource_logging.fmt_millions(total)}"
+            f" trainable={resource_logging.fmt_millions(trainable)}"
+            f" effective_batch={self.train_cfg.batch_size}x{self.accum_steps}"
+            f"x{self.dist_ctx.world_size}"
+            f" precision={self.train_cfg.precision}"
+        )
+        self.progress.write(resource_logging.resources_line(self.step_ctx.device, phase))
 
     def _resume_state(self) -> tuple[dict, dict]:
         """Loader position and loop counters for a checkpoint. Collective with DDP: every
