@@ -231,7 +231,7 @@ _V5_MODEL_SECTION = {
 }
 
 
-def _ui_cfg_values(manifest, output_dir):
+def _ui_cfg_values(manifest, output_dir, overrides=None):
     """_config_from_ui の引数（UI値相当）を签名から組み立てる（並び順変更に強い）。"""
     import inspect
 
@@ -255,6 +255,8 @@ def _ui_cfg_values(manifest, output_dir):
         "early_stopping": False, "es_patience": 10, "es_min_delta": 0.0,
         "use_ema": False, "ema_decay": 0.999, "seed": 0,
     }
+    if overrides:
+        values.update(overrides)
     sig = inspect.signature(gradio_app._config_from_ui)
     args = []
     for name in sig.parameters:
@@ -585,6 +587,63 @@ class GradioTrainV5Tests(unittest.TestCase):
                 ga.CONFIGS_DIR, ga.LOGS_DIR = orig
             self.assertIs(written["model"]["use_duration_predictor"], True)
             self.assertEqual(written["train"]["train_mode"], "duration_only")
+
+    def _write_v5_cfg_file(self, tmp_path: Path) -> Path:
+        import yaml
+
+        p = tmp_path / "v5.yaml"
+        p.write_text(yaml.safe_dump({
+            "model": dict(_V5_MODEL_SECTION),
+            "train": {"batch_size": 1},
+            "sampling": {"full_probability": 0.5},
+        }), encoding="utf-8")
+        return p
+
+    def _run_start_train(self, tmp_path: Path, config_path, overrides=None, resume=("", False)):
+        import yaml
+
+        configs_dir = tmp_path / "configs"
+        logs_dir = tmp_path / "logs"
+        ga = self.gradio_app
+        ui_args = _ui_cfg_values("m.jsonl", str(tmp_path / "out"), overrides)
+        resume_enabled, resume_checkpoint = resume
+        orig = (ga.CONFIGS_DIR, ga.LOGS_DIR)
+        ga.CONFIGS_DIR, ga.LOGS_DIR = configs_dir, logs_dir
+        try:
+            with unittest.mock.patch.object(ga.subprocess, "Popen", _FakePopen):
+                ga._start_train(
+                    "m.jsonl", str(tmp_path / "out"), str(config_path),
+                    False, 10, 0.0, False, 0.999,
+                    resume_enabled, resume_checkpoint, "EMAのみ", 1, "sdpa",
+                    *ui_args,
+                )
+            return yaml.safe_load((configs_dir / "_train_tmp.yaml").read_text(encoding="utf-8"))
+        finally:
+            ga.CONFIGS_DIR, ga.LOGS_DIR = orig
+
+    def test_start_train_v5_disables_wandb_without_project(self):
+        # 「ローカルメトリクスログ」欄（上流意味は W&B 有効化）の取り違えで、
+        # プロジェクト名無しの実実行が init_wandb でクラッシュしないこと
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = self._write_v5_cfg_file(tmp_path)
+            written = self._run_start_train(
+                tmp_path, cfg,
+                overrides={"wandb_enabled": True, "wandb_project": None},
+            )
+        self.assertFalse(written["train"]["wandb_enabled"])
+
+    def test_start_train_v5_keeps_wandb_with_project(self):
+        # 明示的なプロジェクト名指定は本物の W&B として有効のままであること
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = self._write_v5_cfg_file(tmp_path)
+            written = self._run_start_train(
+                tmp_path, cfg,
+                overrides={"wandb_enabled": True, "wandb_project": "my-proj"},
+            )
+        self.assertTrue(written["train"]["wandb_enabled"])
+        self.assertEqual(written["train"]["wandb_project"], "my-proj")
 
 
 if __name__ == "__main__":

@@ -1869,6 +1869,16 @@ def _start_train(
         if _ftls is not None and int(_ftls) <= 0:
             cfg_data["train"]["fixed_target_latent_steps"] = None
         base_cfg.update(cfg_data)
+    # 上流 v5 の wandb_enabled は本物の W&B 起動（wandb_mode 既定=online → ログイン必須、
+    # 未ログインだと init_wandb が UsageError でクラッシュする）。この欄のレガシー GUI での
+    # 意味は「ローカルメトリクスログ」で、v5 パイプラインにはその出力自体が無い。
+    # 取り違えによる誤起動を防ぐため、W&B プロジェクト名が未設定なら v5 では無効化する
+    # （GUI のライブメトリクスはログの step= 行解析で動作する）。プロジェクト名が
+    # 指定されていれば本物の W&B として有効（wandb login が必要）。
+    if is_v5_run:
+        _train_sec = base_cfg.setdefault("train", {})
+        if not str(_train_sec.get("wandb_project") or "").strip():
+            _train_sec["wandb_enabled"] = False
     # v5 の resume（学習 checkpoint .pt）は、checkpoint に保存された sampling と
     # length_repeat の一致を上流が要求する（restore_resume_state）。さらに dataloader の
     # 状態復元は保存時の worker 構成（num_workers 等）と一致しないと StatefulDataLoader が
