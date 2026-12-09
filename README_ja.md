@@ -67,7 +67,7 @@ English → [README.md](README.md)
 **補足**
 
 - **量子化チェックポイント**（`Aratako/Irodori-TTS-v5-Small-Quantized` や `Aratako/Irodori-TTS-v4-Small-Quantized` 等の torchao 形式）は **推論専用** です。読込には `uv sync --extra quantization`（torchao）が必要です。`--init-checkpoint` での学習再開には使用できません（フル精度ベースで学習 → マージ → 量子化の順で運用）。
-- マニフェスト作成（`prepare_manifest.py` / Prepare Manifest タブ）のモードは `model_v1`(dim128) / `model_v2` / `model_v3` / `model_v4`(既定、話者+caption列) / `voice_design`(caption列必須) です。**`model_v5` モードはまだありません**が、v5 学習でも潜在（dim32）はそのまま使えるため、`model_v4` モードで生成したマニフェストへ `voice_captions` / `style_captions` を追補して使います（→ [学習フロー](#v5-の学習フロー)）。
+- マニフェスト作成（`prepare_manifest.py` / Prepare Manifest タブ）のモードは `model_v1`(dim128) / `model_v2` / `model_v3` / `model_v4`(既定、話者+caption列) / `model_v5`(話者+voice/style caption列) / `voice_design`(caption列必須) です。v5 学習はモード=`model_v5` を使います（潜在は dim32 で v4 と共通。🎙️ Dataset作成タブの v5 出力 CSV をそのまま入力にできます → [学習フロー](#v5-の学習フロー)）。
 - 学習時は YAML の `model:` セクションで `use_caption_condition`、`use_duration_predictor`、`text_encoder_type: pretrained` 等を指定できます（v1〜v4 レガシー経路）。v5 学習 config は上流のスキーマに従います（[docs/parameters.md](docs/parameters.md)）。
 - **v4-Large 学習コンフィグ** — `configs/train_v4_large.yaml` / `configs/train_v4_large_duration.yaml` を同梱（事前学習テキストエンコーダは `google/t5gemma-2-1b-1b`、本体/事前TEとも muon 分離）。上流でのHF公開は未定のため設定同梱のみ（モデルコードの変更不要なし）。
 - **MeanFlowチェックポイント** — 蒸留で生成したチェックポイントはメタデータに `flow_parameterization: meanflow` を持ち、推論（infer.py / Gradio）では自動で4 NFEサンプリングになります（実行時CFGは無効。CFGは学習時にteacherへ融合済み）。v5 の蒸留は `configs/train_v5_small_meanflow.yaml`、v4.1 は `configs/train_v4_small_meanflow.yaml`（レガシー経路の詳細は `docs/meanflow.md`）。
@@ -335,13 +335,14 @@ v5 のガイダンス調整・キャプションやタグの書き方の解説�
 
 | モード | コーデック | 説明 |
 |---|---|---|
+| `model_v5` | dim32 | 話者 + voice_captions/style_captions列、v5-Small / v5.1用（列名はCaption欄で「voice列,style列」指定可、既定は標準列名） |
 | `model_v4` | dim32（既定） | 話者 + キャプション列、v4-Small / v4.1-Small用 |
 | `model_v3` | dim32 | 話者条件、v3モデル用 |
 | `model_v2` | dim32 | 話者条件、v2モデル用 |
 | `model_v1` | dim128 | 話者条件、v1モデル用 |
 | `voice_design` | dim32 | キャプション条件（caption列必須） |
 
-> **v5 マニフェスト**: `model_v5` モードはまだありません。v5 学習には `model_v4` モードで生成した潜在（dim32は共通）とマニフェストへ、各行に `voice_captions` / `style_captions`（文字列配列）を追補します。→ [学習フロー](#v5-の学習フロー)
+> **v5 マニフェスト**: モード=`model_v5` で `voice_captions` / `style_captions`（文字列配列）付きマニフェストを直接生成できます。🎙️ Dataset作成タブで対象モデルバージョン=v5 とすると同じ列名付きの `metadata.csv` が作れます（→ [学習フロー](#v5-の学習フロー)）
 
 ```bash
 # CLI同等
@@ -441,7 +442,7 @@ v5系向けプリセット `configs/train_v5_small_lora.yaml`、v4系向けプ�
 |---|---|
 | Whisperモデル | `tiny` / `base` / `small` / `medium` / `large-v3` |
 | 言語 | 言語コード（例 `ja`）または自動判定 |
-| 話者フィールドモード | `speaker`（speaker_id列）/ `caption`（VoiceDesignモード） |
+| 対象モデルバージョン | v1〜v5。出力CSVの列仕様を決める（v4=speaker+caption列、v5=speaker+voice_captions/style_captions列） |
 | 出力形式 | `CSV` / `JSONL` |
 
 **パイプライン** — スライス → キャプションを連続実行。
@@ -449,6 +450,8 @@ v5系向けプリセット `configs/train_v5_small_lora.yaml`、v4系向けプ�
 **絵文字キャプション** — 各音声から音響特徴量（ピッチ、エネルギー、話速、MFCC差分、ZCR）を抽出し、LLM APIでIrodori-TTS互換の感情絵文字注釈を付与します。対応API: `lm_studio` / `groq` / `openai` / `together`。
 
 **音声分析キャプション（VoiceDesign）** — VoiceDesignモード選択時、LLMへ2回目の呼び出しを行い、音響特徴のみからなる声質記述キャプション（`caption`列）を自動生成します。読み上げ内容は含みません。
+
+**v5音声スタイルcaption** — 対象モデルバージョン=v5 のとき、LLMで音響特徴のみから `voice_captions`（どんな声か）と `style_captions`（どんな話し方か）列を自動生成します。text列（絵文字caption）は変更しません。システムプロンプトは `gui_setting/system_prompt_tag.txt`（⚙️設定タブで差し替え可）。生成したCSVは Prepare Manifest タブのモード=`model_v5` でそのままv5学習用マニフェストになります。
 
 > 絵文字キャプションはCSV出力形式が必須で、本体キャプション処理の後に自動実行されます。
 
@@ -513,7 +516,7 @@ uv run python quantize_checkpoint.py checkpoints/model.safetensors --quantizatio
 
 完全な手順は [docs/training.md](docs/training.md)、設定キーは [docs/parameters.md](docs/parameters.md) にあります（v5 config は上流のスキーマに従います）。
 
-1. **マニフェスト準備。** `prepare_manifest.py` には `model_v5` モードが無いため、`model_v4` モードで DACVAE 潜在（dim32 は v5 と共通）とマニフェストを生成してから、各行へ `voice_captions` / `style_captions`（文字列配列・複数候補可）を追補します。参照音声付き学習の `speaker_id` はそのまま使えます。
+1. **マニフェスト準備。** `prepare_manifest.py --mode model_v5` で DACVAE 潜在（dim32）と `voice_captions` / `style_captions`（文字列配列・複数候補可）付きマニフェストを直接生成します。CSV 側の列名は `--voice-caption-column` / `--style-caption-column` で指定でき、既定は標準列名です。🎙️ Dataset作成タブ（対象モデルバージョン=v5）の出力 CSV をそのまま使えます。参照音声付き学習の `speaker_id` はそのまま使えます。
 
 ```json
 {"text": "こんにちは", "latent_path": "my_manifest/latents/00001.pt", "speaker_id": "myorg/my_dataset:speaker_001", "num_frames": 750, "voice_captions": ["落ち着いた低めの声の男性"], "style_captions": ["穏やかに、ゆっくりと"]}
@@ -549,9 +552,12 @@ uv run python train.py \
 uv run python prepare_manifest.py \
   --dataset myorg/my_dataset \
   --split train \
+  --mode model_v5 \
   --audio-column audio \
   --text-column text \
   --speaker-column speaker \
+  --voice-caption-column voice_captions \
+  --style-caption-column style_captions \
   --output-manifest my_manifest/train_manifest.jsonl \
   --latent-dir my_manifest/latents \
   --device cuda
@@ -613,8 +619,8 @@ Irodori-TTS/
 ├── infer.py                              # CLI推論（世代自動判定）
 ├── gradio_app.py                         # Gradio Web UI（全機能）
 ├── mani_gui.py                           # マニフェスト生成の簡易GUI（旧版・動作しない → Prepare Manifestタブを使用）
-├── prepare_manifest.py                   # 音声 → DACVAE潜在 前処理（model_v1〜v4 / voice_design モード）
-├── dataset_tools.py                      # スライス / Whisperキャプション / 絵文字・音声分析キャプション
+├── prepare_manifest.py                   # 音声 → DACVAE潜在 前処理（model_v1〜v5 / voice_design モード）
+├── dataset_tools.py                      # スライス / Whisperキャプション / 絵文字・音声分析・v5音声スタイルcaption
 ├── merge.py                              # モデルマージ（世代別グループ表・世代違い拒否）
 ├── lora_merge.py                         # LoRAマージ / 焼き込み（アダプタ世代判定）
 ├── convert_checkpoint_to_safetensors.py  # .pt → .safetensors（v5=上流版、v1〜v4はレガシーへ振り分け）

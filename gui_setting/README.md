@@ -8,11 +8,12 @@ Gradio GUI（`gradio_app.py`）と `dataset_tools.py` が使う設定置き場�
 |---|---|
 | `system_prompt_emoji.txt` | 絵文字キャプション生成のシステムプロンプト初期テキスト（EMOJI_ANNOTATIONS仕様） |
 | `system_prompt_voice_analysis.txt` | 音声分析キャプション生成のシステムプロンプト初期テキスト |
+| `system_prompt_tag.txt` | v5 音声スタイルキャプション（voice_captions / style_captions）生成のシステムプロンプト初期テキスト |
 | `README.md` | このファイル |
 
 - 中身を編集すると、その内容がそのままLLMのシステムプロンプトとして使われます。
 - 別ファイルを使いたい場合は、GUIの「⚙️ 設定」タブでパスを指定してください（空欄ならこの初期ファイルが使われます）。
-- CLIの場合は `dataset_tools.py emoji_caption --emoji-prompt-file <path> --voice-prompt-file <path>` で指定します。
+- CLIの場合は `dataset_tools.py emoji_caption --emoji-prompt-file <path> --voice-prompt-file <path> --tag-prompt-file <path>` で指定します。
 
 ## 生成されるファイル（git管理外・コミット対象外）
 

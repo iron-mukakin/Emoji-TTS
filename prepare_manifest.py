@@ -21,7 +21,62 @@ import torch.multiprocessing as mp
 from datasets import Audio, load_dataset
 from tqdm import tqdm
 
-from irodori_tts.legacy_v4.codec import DACVAECodec
+def _load_codec(args: argparse.Namespace, device: Any):
+    """--mode に応じて符号化用 codec を読み込む。
+
+    model_v5: v5 コア実装 (irodori_tts.codec.DACVAECodec)。
+    未指定（従来動作）: legacy_v4 実装のまま。
+    """
+    if getattr(args, "mode", None) == "model_v5":
+        from irodori_tts.codec import DACVAECodec
+    else:
+        from irodori_tts.legacy_v4.codec import DACVAECodec
+    return DACVAECodec.load(
+        repo_id=args.codec_repo,
+        device=str(device),
+        deterministic_encode=bool(args.codec_deterministic_encode),
+        deterministic_decode=bool(args.codec_deterministic_decode),
+        normalize_db=args.normalize_db,
+    )
+
+
+def _parse_caption_list(value: Any) -> list[str] | None:
+    """voice/style caption 列のセル値 → caption文字列リスト（または None）。
+
+    - None・空文字・NaN → None（その行は caption なし）
+    - list/tuple → 全て空でない文字列であること（条件外は ValueError）
+    - 文字列 → '[' で始まるなら JSON 配列として解釈。そうでなければ単一の caption 文
+    （上流 v5 マニフェスト仕様: lists of non-empty strings。空・null は caption なし）
+    """
+    if value is None:
+        return None
+    if isinstance(value, float) and math.isnan(value):
+        return None
+    if isinstance(value, (list, tuple)):
+        items = list(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+            except ValueError as exc:
+                raise ValueError(f"captions must be a string array: {exc}") from exc
+            if not isinstance(parsed, list):
+                raise ValueError("captions must be a string array")
+            items = parsed
+        else:
+            return [text]
+    else:
+        raise ValueError("captions must be a string array")
+
+    captions: list[str] = []
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError("captions must be a string array (non-empty strings only)")
+        captions.append(item.strip())
+    return captions or None
 
 
 def _patch_folder_builder_metadata_types() -> None:
@@ -218,6 +273,8 @@ class _PreparedItem:
     status: str  # "ok", "skip", "error"
     text: str | None = None
     caption: str | None = None
+    voice_captions: list[str] | None = None
+    style_captions: list[str] | None = None
     wav: torch.Tensor | None = None
     sample_rate: int | None = None
     speaker_id: str | None = None
@@ -240,6 +297,29 @@ def _prepare_example(
         if args.caption_column:
             caption = _coerce_text(sample.get(args.caption_column, ""))
             caption = caption.strip()
+
+        voice_captions: list[str] | None = None
+        style_captions: list[str] | None = None
+        if args.voice_caption_column:
+            try:
+                voice_captions = _parse_caption_list(
+                    sample.get(args.voice_caption_column)
+                )
+            except ValueError as exc:
+                return _PreparedItem(
+                    idx=idx, status="skip",
+                    skip_reason="invalid_voice_captions", error=str(exc),
+                )
+        if args.style_caption_column:
+            try:
+                style_captions = _parse_caption_list(
+                    sample.get(args.style_caption_column)
+                )
+            except ValueError as exc:
+                return _PreparedItem(
+                    idx=idx, status="skip",
+                    skip_reason="invalid_style_captions", error=str(exc),
+                )
 
         if not text:
             return _PreparedItem(idx=idx, status="skip", skip_reason="empty_text")
@@ -286,6 +366,8 @@ def _prepare_example(
             status="ok",
             text=text,
             caption=caption,
+            voice_captions=voice_captions,
+            style_captions=style_captions,
             wav=wav,
             sample_rate=sr,
             speaker_id=speaker_id,
@@ -575,6 +657,13 @@ def _run_worker(
         raise ValueError(
             f"caption column not found: {args.caption_column}; available={ds.column_names}"
         )
+    for caption_arg in ("voice_caption_column", "style_caption_column"):
+        caption_col = getattr(args, caption_arg, None)
+        if caption_col and caption_col not in ds.column_names:
+            raise ValueError(
+                f"{caption_arg.replace('_', '-')} not found: {caption_col}; "
+                f"available={ds.column_names}"
+            )
 
     if args.target_sample_rate is not None:
         ds = ds.cast_column(args.audio_column, Audio(sampling_rate=args.target_sample_rate))
@@ -591,13 +680,7 @@ def _run_worker(
                 "--normalize-db requires audiotools. Install audiotools or set --normalize-db none."
             ) from exc
 
-    codec = DACVAECodec.load(
-        repo_id=args.codec_repo,
-        device=str(device),
-        deterministic_encode=bool(args.codec_deterministic_encode),
-        deterministic_decode=bool(args.codec_deterministic_decode),
-        normalize_db=args.normalize_db,
-    )
+    codec = _load_codec(args, device)
 
     start = max(0, int(args.skip_samples))
     total: int | None = None
@@ -700,6 +783,8 @@ def _run_worker(
         sr = item.sample_rate
         text = item.text
         caption = item.caption
+        voice_captions = item.voice_captions
+        style_captions = item.style_captions
         speaker_id = item.speaker_id
         if wav is None or sr is None or text is None:
             _inc_skip("prepare_error")
@@ -728,6 +813,10 @@ def _run_worker(
         }
         if args.caption_column:
             payload["caption"] = "" if caption is None else str(caption)
+        if args.voice_caption_column:
+            payload["voice_captions"] = voice_captions or []
+        if args.style_caption_column:
+            payload["style_captions"] = style_captions or []
         if speaker_id is not None:
             payload["speaker_id"] = speaker_id
         out_f.write(json.dumps(payload, ensure_ascii=False) + "\n")
@@ -817,6 +906,17 @@ def main() -> None:
     parser.add_argument("--config", default=None, help="HF dataset config/subset")
     parser.add_argument("--split", default="train", help="Dataset split (default: train)")
     parser.add_argument(
+        "--mode",
+        choices=["model_v5"],
+        default=None,
+        help=(
+            "Manifest mode. 'model_v5': encode with the v5 core codec "
+            "(irodori_tts.codec.DACVAECodec) and combine with "
+            "--voice-caption-column/--style-caption-column for v5 training manifests. "
+            "Unset (default) keeps the legacy v4 codec path unchanged."
+        ),
+    )
+    parser.add_argument(
         "--data-files",
         nargs="+",
         action="append",
@@ -832,6 +932,23 @@ def main() -> None:
         "--caption-column",
         default=None,
         help="Optional caption column name for Voice Design manifests.",
+    )
+    parser.add_argument(
+        "--voice-caption-column",
+        default=None,
+        help=(
+            "Optional voice caption column (v5 manifests: 'voice_captions'). "
+            "Cell value: caption text (single), or JSON string array for multiple captions. "
+            "Empty = no caption for that row."
+        ),
+    )
+    parser.add_argument(
+        "--style-caption-column",
+        default=None,
+        help=(
+            "Optional style caption column (v5 manifests: 'style_captions'). "
+            "Same cell format as --voice-caption-column."
+        ),
     )
     parser.add_argument(
         "--speaker-column",

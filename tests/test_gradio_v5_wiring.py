@@ -1,0 +1,126 @@
+"""Gradio GUI の v5 対応配線（データセット列仕様・manifestコマンド生成）。
+
+gradio_app の純関数だけを検証する（サーバ起動・ネットワーク無し）。
+"""
+
+import importlib.util
+import tempfile
+import unittest
+from pathlib import Path
+
+_HAS_GRADIO = importlib.util.find_spec("gradio") is not None
+
+
+def _pm_command(prepare_mode, caption_col="", speaker_col=""):
+    import gradio_app
+
+    return gradio_app._build_manifest_command(
+        "local_csv",
+        "my_dataset/metadata.csv",
+        "train",
+        prepare_mode,
+        "audio", "text", speaker_col, caption_col,
+        "out/manifest.jsonl", "out/latents", "cpu", "",
+    )
+
+
+@unittest.skipUnless(_HAS_GRADIO, "gradio が未インストール")
+class GradioV5WiringTests(unittest.TestCase):
+    def setUp(self):
+        import gradio_app
+
+        self.gradio_app = gradio_app
+
+    # --- DSタブ: 列仕様 -----------------------------------------------------------------
+
+    def test_ds_wanted_columns_per_version(self):
+        self.assertEqual(self.gradio_app._ds_wanted_columns("v5"), (True, False, True))
+        self.assertEqual(self.gradio_app._ds_wanted_columns("v4"), (True, True, False))
+        self.assertEqual(self.gradio_app._ds_wanted_columns("v3"), (True, False, False))
+        self.assertEqual(self.gradio_app._ds_wanted_columns(""), (False, False, False))
+
+    def test_v5_offered_in_version_choices(self):
+        values = [value for _, value in self.gradio_app._DS_VERSION_CHOICES]
+        self.assertIn("v5", values)
+
+    def test_version_info_text_mentions_caption_columns(self):
+        text = self.gradio_app._ds_version_info_text("v5")
+        self.assertIn("voice_captions", text)
+        self.assertIn("style_captions", text)
+
+    # --- PMタブ: prepare_manifest コマンド生成 -------------------------------------------
+
+    def test_model_v5_command_uses_default_caption_columns(self):
+        cmd = _pm_command("model_v5")
+        self.assertIn("--mode", cmd)
+        self.assertIn("model_v5", cmd)
+        i = cmd.index("--voice-caption-column")
+        self.assertEqual(cmd[i + 1], "voice_captions")
+        i = cmd.index("--style-caption-column")
+        self.assertEqual(cmd[i + 1], "style_captions")
+
+    def test_model_v5_custom_column_names(self):
+        cmd = _pm_command("model_v5", caption_col="vc,sc", speaker_col="spk")
+        i = cmd.index("--voice-caption-column")
+        self.assertEqual(cmd[i + 1], "vc")
+        i = cmd.index("--style-caption-column")
+        self.assertEqual(cmd[i + 1], "sc")
+        i = cmd.index("--speaker-column")
+        self.assertEqual(cmd[i + 1], "spk")
+
+    def test_model_v5_single_column_means_voice_only(self):
+        cmd = _pm_command("model_v5", caption_col="vc")
+        self.assertIn("--voice-caption-column", cmd)
+        self.assertNotIn("--style-caption-column", cmd)
+
+    def test_model_v4_command_unchanged(self):
+        # 後方互換: v4 は --mode を付けない従来の挙動のまま
+        cmd = _pm_command("model_v4", caption_col="caption", speaker_col="spk")
+        self.assertNotIn("--mode", cmd)
+        self.assertNotIn("--voice-caption-column", cmd)
+        self.assertIn("--caption-column", cmd)
+
+    def test_v5_uses_dim32_codec_repo(self):
+        cmd = _pm_command("model_v5")
+        i = cmd.index("--codec-repo")
+        self.assertEqual(cmd[i + 1], "Aratako/Semantic-DACVAE-Japanese-32dim")
+
+    # --- PMタブ: 列名の事前検証 ----------------------------------------------------------
+
+    def test_validate_local_meta_columns_v5_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "metadata.csv"
+            csv_path.write_text("file_name,text,speaker\na.wav,いう,SPK\n", encoding="utf-8")
+            error = self.gradio_app._validate_local_meta_columns(
+                "local_csv", str(csv_path), "speaker", "", prepare_mode="model_v5"
+            )
+        self.assertIsNotNone(error)
+        self.assertIn("voice_captions", error)
+
+    def test_validate_local_meta_columns_v5_present_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "metadata.csv"
+            csv_path.write_text(
+                "file_name,text,speaker,voice_captions,style_captions\n"
+                "a.wav,いう,SPK,,\n",
+                encoding="utf-8",
+            )
+            error = self.gradio_app._validate_local_meta_columns(
+                "local_csv", str(csv_path), "speaker", "", prepare_mode="model_v5"
+            )
+        self.assertIsNone(error)
+
+    def test_validate_local_meta_columns_v4_unaffected(self):
+        # 後方互換: v4 では v5 列チェックを行わない
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "metadata.csv"
+            csv_path.write_text("file_name,text,speaker,caption\na.wav,いう,SPK,c\n",
+                                encoding="utf-8")
+            error = self.gradio_app._validate_local_meta_columns(
+                "local_csv", str(csv_path), "speaker", "caption", prepare_mode="model_v4"
+            )
+        self.assertIsNone(error)
+
+
+if __name__ == "__main__":
+    unittest.main()

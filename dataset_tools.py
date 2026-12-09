@@ -29,12 +29,21 @@ dataset_tools.py
       --slice-output /path/to/sliced/ \
       --output-manifest /path/to/manifest.jsonl
 
-  # 対象モデルバージョン別の列仕様（v4は speaker列 + caption列 を同時出力）
+  # 対象モデルバージョン別の列仕様（v4は speaker列+caption列、v5は speaker列+voice/style caption列）
   python dataset_tools.py caption \
       --input  /path/to/sliced/ \
       --output-manifest /path/to/metadata.csv --format csv \
       --model-version v4 --speaker-id SPEAKER_A \
       --caption-source acoustic   # 後で emoji_caption --model-version v4 --voice-caption で埋める
+
+  # v5: voice_captions / style_captions 列（音声分析で後から埋める）
+  python dataset_tools.py caption \
+      --input  /path/to/sliced/ \
+      --output-manifest /path/to/metadata.csv --format csv \
+      --model-version v5 --speaker-id SPEAKER_A
+  python dataset_tools.py emoji_caption \
+      --csv /path/to/metadata.csv --wav-dir /path/to/wavs/ \
+      --model-version v5 --tag-caption --api lm_studio
 
   # 絵文字キャプション生成（GUIで操作推奨）
   python dataset_tools.py emoji_caption \
@@ -68,14 +77,19 @@ DEFAULT_WHISPER_MODEL = "medium"
 DEFAULT_SR = 16000  # Whisper の内部サンプリングレート
 
 # モデル世代別 manifest 列仕様（prepare_manifest.py のモード・irodori_tts/model_version.py と対応）
-MODEL_VERSION_KEYS = ("v1", "v2", "v3", "v3_voicedesign", "v4")
+MODEL_VERSION_KEYS = ("v1", "v2", "v3", "v3_voicedesign", "v4", "v5")
 MANIFEST_COLUMNS_FOR_VERSION: dict[str, tuple[str, ...]] = {
     "v1": (),
     "v2": (),
     "v3": ("speaker",),
     "v3_voicedesign": ("caption",),
     "v4": ("speaker", "caption"),
+    "v5": ("speaker", "voice_captions", "style_captions"),
 }
+
+# v5 の caption 列（上流 v5 マニフェストの voice_captions / style_captions に対応。
+# 各セルは短文1つ、または JSON 文字列配列で複数 caption。空 = caption なし）
+V5_CAPTION_COLUMNS = ("voice_captions", "style_captions")
 
 # caption列の内容仕様
 #   fixed      : --voice-design-caption で指定した固定テキスト
@@ -97,6 +111,7 @@ WHISPER_MODEL_MEM_GB = {
 GUI_SETTING_DIR = Path(__file__).resolve().parent / "gui_setting"
 DEFAULT_EMOJI_PROMPT_FILE = GUI_SETTING_DIR / "system_prompt_emoji.txt"
 DEFAULT_VOICE_PROMPT_FILE = GUI_SETTING_DIR / "system_prompt_voice_analysis.txt"
+DEFAULT_TAG_PROMPT_FILE = GUI_SETTING_DIR / "system_prompt_tag.txt"
 
 
 def load_system_prompt_file(path, default_file: Path, label: str) -> str:
@@ -122,6 +137,13 @@ def load_voice_analysis_caption_rules(prompt_file=None) -> str:
     """音声分析キャプション用システムプロンプトを読み込む。"""
     return load_system_prompt_file(
         prompt_file, DEFAULT_VOICE_PROMPT_FILE, "VOICE_ANALYSIS_CAPTION_RULES"
+    )
+
+
+def load_tag_caption_rules(prompt_file=None) -> str:
+    """v5 音声スタイルキャプション（voice/style captions）用システムプロンプトを読み込む。"""
+    return load_system_prompt_file(
+        prompt_file, DEFAULT_TAG_PROMPT_FILE, "TAG_CAPTION_RULES"
     )
 
 # API設定
@@ -362,10 +384,10 @@ def _resolve_manifest_columns(
     voice_design_caption: str | None,
     caption_source: str | None,
     log_fn,
-) -> tuple[bool, bool, str | None]:
+) -> tuple[bool, bool, bool, str | None]:
     """対象モデルバージョンから manifest の列仕様を解決する。
 
-    戻り値: (speaker列を出すか, caption列を出すか, caption内容仕様)
+    戻り値: (speaker列を出すか, caption列を出すか, voice/style caption列を出すか, caption内容仕様)
     model_version 未指定時は従来の --voice-design フラグ挙動と互換にする。
     """
     if model_version:
@@ -376,12 +398,14 @@ def _resolve_manifest_columns(
         cols = MANIFEST_COLUMNS_FOR_VERSION[model_version]
         want_speaker = "speaker" in cols
         want_caption = "caption" in cols
+        want_caption_pair = "voice_captions" in cols
         if voice_design and not want_caption:
             log_fn(f"[ガードレール] model_version={model_version} はcaption列を使用しないため --voice-design は無視します")
     else:
         # 従来動作（レガシー互換）: voice_design で caption列、それ以外は speaker列
         want_speaker = not voice_design
         want_caption = voice_design
+        want_caption_pair = False
 
     caption_src: str | None = None
     if want_caption:
@@ -393,6 +417,11 @@ def _resolve_manifest_columns(
         if caption_src == "fixed" and not (voice_design_caption and str(voice_design_caption).strip()):
             log_fn("[ガードレール] caption仕様は 'fixed' ですがcaptionテキストが空です。'transcript' にフォールバックします")
             caption_src = "transcript"
+    elif want_caption_pair:
+        # v5: voice/style caption列は音声分析（emoji_caption --tag-caption）でのみ埋める。
+        # 文字起こし時点では常に空欄で作る。
+        if caption_source:
+            log_fn("[ガードレール] v5のcaption列は音声分析専用です。--caption-source は無視します")
     elif caption_source:
         log_fn("[ガードレール] caption列を出力しないため --caption-source は無視します")
 
@@ -401,7 +430,7 @@ def _resolve_manifest_columns(
     if not want_speaker and speaker_id:
         log_fn("[ガードレール] speaker列を出力しないため speaker_id は無視します")
 
-    return want_speaker, want_caption, caption_src
+    return want_speaker, want_caption, want_caption_pair, caption_src
 
 
 def slice_audio(
@@ -582,8 +611,10 @@ def caption_audio(
         v3               : + speaker 列
         v3_voicedesign   : + caption 列
         v4               : + speaker 列 + caption 列（v4学習は話者とcaptionを同時学習できる）
+        v5               : + speaker 列 + voice_captions,style_captions 列
+                           （caption列は空で作り、emoji_caption --tag-caption（音声分析）で埋める）
 
-    出力CSV ヘッダー: file_name,text[,speaker][,caption]
+    出力CSV ヘッダー: file_name,text[,speaker][,caption][,voice_captions,style_captions]
     出力JSONL: {"text": "...", "audio_path": "...", "speaker": "...", "caption": "..."}
 
     Parameters
@@ -595,7 +626,7 @@ def caption_audio(
     speaker_id      : speaker列へ付与する話者ID（空でも列自体は出力される）
     voice_design    : 従来互換フラグ。model_version 未指定時に caption列を有効化
     voice_design_caption : caption仕様 'fixed' 時の固定captionテキスト
-    model_version   : 対象モデルバージョン（v1/v2/v3/v3_voicedesign/v4）。列仕様を決める
+    model_version   : 対象モデルバージョン（v1/v2/v3/v3_voicedesign/v4/v5）。列仕様を決める
     caption_source  : caption列の内容仕様（fixed/transcript/acoustic）
     output_format   : "jsonl" または "csv"
     recursive       : フォルダを再帰的に検索するか
@@ -613,7 +644,7 @@ def caption_audio(
     _require("faster_whisper", "faster-whisper")
     from faster_whisper import WhisperModel
 
-    want_speaker, want_caption, caption_src = _resolve_manifest_columns(
+    want_speaker, want_caption, want_caption_pair, caption_src = _resolve_manifest_columns(
         model_version, voice_design, speaker_id, voice_design_caption, caption_source, log_fn,
     )
 
@@ -687,6 +718,10 @@ def caption_audio(
                 record["caption"] = ""  # emoji_caption（音声分析）で後から埋める
             else:  # transcript
                 record["caption"] = text
+        if want_caption_pair:
+            # v5: voice/style caption列は emoji_caption --tag-caption（音声分析）で後から埋める
+            for col in V5_CAPTION_COLUMNS:
+                record[col] = ""
         if want_speaker and (speaker_id or model_version):
             record["speaker"] = str(speaker_id).strip() if speaker_id else ""
 
@@ -697,7 +732,11 @@ def caption_audio(
     fmt = output_format.lower()
     if fmt == "csv":
         # speaker/caption列はモデルバージョン仕様どおり出力（話者ID未入力でも列は維持）
-        _write_csv(records, output_manifest, speaker_mode=want_speaker, caption_mode=want_caption)
+        _write_csv(
+            records, output_manifest,
+            speaker_mode=want_speaker, caption_mode=want_caption,
+            caption_pair_mode=want_caption_pair,
+        )
     else:
         _write_jsonl(records, output_manifest)
 
@@ -711,16 +750,28 @@ def _write_jsonl(records: list[dict], path: Path) -> None:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
-def _write_csv(records: list[dict], path: Path, *, speaker_mode: bool = False, caption_mode: bool = False) -> None:
+def _write_csv(
+    records: list[dict],
+    path: Path,
+    *,
+    speaker_mode: bool = False,
+    caption_mode: bool = False,
+    caption_pair_mode: bool = False,
+) -> None:
     """
     出力形式（列はモデルバージョン仕様で決まる）:
-        file_name,text[,speaker][,caption]
+        file_name,text[,speaker][,caption][,voice_captions,style_captions]
       - speaker列 : speaker_mode=True、またはレコードにspeaker値が存在なら出力
       - caption列 : caption_mode=True、またはレコードにcaptionが存在なら出力
+      - voice/style caption列 : caption_pair_mode=True、またはレコードに
+        voice_captionsが存在なら出力（v5仕様）
       （v4では speaker列 と caption列 の両方を同時に出力する）
     """
     with open(path, "w", encoding="utf-8", newline="") as f:
         has_caption = caption_mode or any("caption" in rec for rec in records)
+        has_caption_pair = caption_pair_mode or any(
+            "voice_captions" in rec for rec in records
+        )
         has_speaker = speaker_mode or any(
             "speaker" in rec or str(rec.get("speaker_id", "")).strip() != ""
             for rec in records
@@ -730,6 +781,8 @@ def _write_csv(records: list[dict], path: Path, *, speaker_mode: bool = False, c
             columns.append("speaker")
         if has_caption:
             columns.append("caption")
+        if has_caption_pair:
+            columns.extend(V5_CAPTION_COLUMNS)
         writer = csv.writer(f)
         writer.writerow(columns)
         for rec in records:
@@ -739,6 +792,12 @@ def _write_csv(records: list[dict], path: Path, *, speaker_mode: bool = False, c
                 row.append(rec.get("speaker", rec.get("speaker_id", "")))
             if has_caption:
                 row.append(rec.get("caption", ""))
+            if has_caption_pair:
+                for col in V5_CAPTION_COLUMNS:
+                    value = rec.get(col, "")
+                    if isinstance(value, (list, tuple)):
+                        value = json.dumps(list(value), ensure_ascii=False)
+                    row.append(value)
             writer.writerow(row)
 
 
@@ -946,6 +1005,102 @@ def _call_llm_voice_caption(
         return ""
 
 
+_TAG_LINE_RE = re.compile(r"^\s*(VOICE|STYLE)\s*[:：]\s*(.*)$", flags=re.IGNORECASE)
+
+_TAG_MAX_LEN = 200  # 上流 v5 検証は "Voice: "+caption が256文字以内。本文は200文字に抑える
+
+
+def _parse_tag_captions(raw: str) -> tuple[str, str]:
+    """v5 caption生成応答を (voice_caption, style_caption) に分離する。
+
+    想定フォーマット（system_prompt_tag.txt）:
+        VOICE: <声質の短文>
+        STYLE: <話し方の短文>
+    行头が VOICE:/STYLE:（大文字小文字・全角コロンは許容）の行のみ採用。
+    本文は絵文字除去・前後空白除去。片方だけでも欠落時は空文字で返す。
+    どちらも無ければ ("", "") を返し、呼び出し側で失敗扱いとする。
+    """
+    if not raw:
+        return "", ""
+    voice = ""
+    style = ""
+    for line in raw.splitlines():
+        m = _TAG_LINE_RE.match(line)
+        if not m:
+            continue
+        key, value = m.group(1).upper(), m.group(2).strip()
+        value = _strip_emoji_characters(value)
+        if len(value) > _TAG_MAX_LEN:
+            value = value[:_TAG_MAX_LEN].rstrip()
+        if key == "VOICE":
+            if not voice:
+                voice = value
+        else:
+            if not style:
+                style = value
+    return voice, style
+
+
+def _call_llm_tags(
+    features: dict,
+    api_provider: str,
+    api_key: str = "",
+    api_base_url: str = "",
+    model_name: str = "",
+    system_prompt: str = "",
+    log_fn=print,
+) -> tuple[str, str]:
+    """音響特徴量のみから v5 の voice/style caption を生成する。
+
+    戻り値: (voice_caption, style_caption)。生成失敗時は ("", "")。
+    文字起こしテキストは一切参照しない。
+    system_prompt が空の場合は gui_setting/ の既定ファイルから読み込む。
+    """
+    try:
+        from openai import OpenAI
+    except ImportError:
+        log_fn("[ERROR] openai パッケージが見つかりません。pip install openai")
+        return "", ""
+
+    if not features:
+        log_fn("  [TAG CAP SKIP] 音響特徴量が空のためcaptionを生成できません")
+        return "", ""
+
+    base_url = api_base_url or API_BASE_URLS.get(api_provider, "")
+    model = model_name or API_DEFAULT_MODELS.get(api_provider, "")
+    key = api_key or ("lm-studio" if api_provider == "lm_studio" else "")
+    client = OpenAI(api_key=key, base_url=base_url)
+
+    features_str = "\n".join(f"  {k}: {v}" for k, v in features.items())
+    user_message = f"【音響特徴量】\n{features_str}"
+
+    if not model:
+        model = "local-model"
+
+    try:
+        resp = client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": system_prompt or load_tag_caption_rules()},
+                {"role": "user", "content": user_message},
+            ],
+            temperature=0.2,
+            max_tokens=300,
+        )
+        raw_content = resp.choices[0].message.content
+        if raw_content is None:
+            log_fn("  [TAG CAP WARN] LLMがNoneを返しました（tool_call応答の可能性）")
+            return "", ""
+        voice, style = _parse_tag_captions(raw_content.strip())
+        if not voice and not style:
+            log_fn("  [TAG CAP WARN] VOICE:/STYLE: 形式で解析できませんでした")
+            return "", ""
+        return voice, style
+    except Exception as e:
+        log_fn(f"  [TAG CAP ERROR] {e}")
+        return "", ""
+
+
 def emoji_caption(
     csv_path: Path,
     wav_dir: Path,
@@ -959,6 +1114,8 @@ def emoji_caption(
     voice_caption: bool = False,
     emoji_prompt_file=None,
     voice_prompt_file=None,
+    tag_caption: bool = False,
+    tag_prompt_file=None,
     retry_count: int = 2,
     log_fn=print,
 ) -> list[dict]:
@@ -966,9 +1123,12 @@ def emoji_caption(
     CSVのtextと対応するwavから音響特徴量を抽出し、LLMで処理する。
 
     処理内容:
-      - text列（全モード共通）: 絵文字キャプション（EMOJI_ANNOTATIONSルール）
+      - text列（v1〜v4）: 絵文字キャプション（EMOJI_ANNOTATIONSルール）
       - caption列（音声分析caption生成が有効な場合のみ）: 音声分析キャプション（VOICE_ANALYSIS_CAPTION_RULESルール）
         → 音響特徴量パラメーターのみを入力。文字起こし内容は一切参照しない。
+      - voice_captions/style_captions列（v5・tag_caption有効時のみ）:
+        音声スタイルキャプション（TAG_CAPTION_RULESルール）
+        → 音響特徴量パラメーターのみを入力。text列は変更しない（v5は絵文字caption不使用）。
 
     入力CSV: file_name, text（必須カラム）
     出力CSV列仕様は model_version に従う:
@@ -976,6 +1136,8 @@ def emoji_caption(
       v3             : + speaker（変更なし）
       v3_voicedesign : + caption（voice_caption有効時は音声分析で生成、無効時は既存値維持）
       v4             : + speaker（維持） + caption（voice_caption有効時は音声分析で生成）
+      v5             : + speaker（維持） + voice_captions,style_captions
+                       （tag_caption有効時は音声分析で生成、無効時は既存値維持。textは不変）
       未指定         : 従来の voice_design フラグ挙動と互換
 
     Parameters
@@ -987,10 +1149,12 @@ def emoji_caption(
     api_base_url  : APIベースURL（省略時はデフォルトを使用）
     model_name    : 使用モデル名（省略時はデフォルトを使用）
     voice_design  : 従来互換フラグ。model_version 未指定時に音声分析captionを有効化
-    model_version : 対象モデルバージョン（v1/v2/v3/v3_voicedesign/v4）。列の保持仕様を決める
+    model_version : 対象モデルバージョン（v1/v2/v3/v3_voicedesign/v4/v5）。列の保持仕様を決める
     voice_caption : caption列を音声分析で生成するか（caption列を持つバージョンでのみ有効）
     emoji_prompt_file : 絵文字キャプション用システムプロンプトtxtのパス（None=gui_setting/既定）
     voice_prompt_file : 音声分析キャプション用システムプロンプトtxtのパス（None=gui_setting/既定）
+    tag_caption   : v5のvoice_captions/style_captions列を音声分析で生成するか（v5でのみ有効）
+    tag_prompt_file : v5音声スタイルキャプション用システムプロンプトtxtのパス（None=gui_setting/既定）
     retry_count   : LLM呼び出し失敗時のリトライ回数
     log_fn        : ログ出力関数
 
@@ -1009,20 +1173,34 @@ def emoji_caption(
             )
         cols = MANIFEST_COLUMNS_FOR_VERSION[model_version]
         want_caption_col = "caption" in cols
+        want_caption_pair = "voice_captions" in cols
         keep_speaker = "speaker" in cols
         voice_analysis = bool(voice_caption) and want_caption_col
+        tag_analysis = bool(tag_caption) and want_caption_pair
+        if voice_caption and not want_caption_col:
+            log_fn(f"[ガードレール] model_version={model_version} はcaption列を使用しないため --voice-caption は無視します")
+        if tag_caption and not want_caption_pair:
+            log_fn(f"[ガードレール] model_version={model_version} はvoice/style caption列を使用しないため --tag-caption は無視します")
+        if want_caption_pair and not tag_caption:
+            log_fn("[ガードレール] v5: --tag-caption 未指定のため voice/style caption列は既存値を維持します（空のまま）")
+        # v5のtext列は絵文字caption不使用（声質・話し方はcaption列で条件付け）。textは不変。
+        emoji_annotation = not want_caption_pair
     else:
         # 従来動作（レガシー互換）
         voice_analysis = voice_design
         want_caption_col = voice_design
+        want_caption_pair = False
+        tag_analysis = False
         keep_speaker = not voice_design
+        emoji_annotation = True
 
     # システムプロンプト読み込み（gui_setting/ 等の外部テキストファイル）。
     # ファイル不存在・空は処理前に失敗させる（fail fast）。
-    emoji_prompt = load_emoji_annotations(emoji_prompt_file)
+    emoji_prompt = load_emoji_annotations(emoji_prompt_file) if emoji_annotation else ""
     voice_prompt = (
         load_voice_analysis_caption_rules(voice_prompt_file) if voice_analysis else ""
     )
+    tag_prompt = load_tag_caption_rules(tag_prompt_file) if tag_analysis else ""
 
     # CSV読み込み
     records: list[dict] = []
@@ -1058,24 +1236,25 @@ def emoji_caption(
             log_fn(f"  [WARN] wavファイルが見つかりません: {wav_path} → テキストのみ")
             features = {}
 
-        # ── LLM呼び出し1: 絵文字キャプション（text列） ──
+        # ── LLM呼び出し1: 絵文字キャプション（text列・v5では行わない） ──
         # EMOJI_ANNOTATIONSシステムプロンプトのみ使用。音声分析ルールとは完全分離。
         emoji_text = text
-        for attempt in range(retry_count + 1):
-            emoji_text = _call_llm_emoji(
-                text, features,
-                api_provider=api_provider,
-                api_key=api_key,
-                api_base_url=api_base_url,
-                model_name=model_name,
-                system_prompt=emoji_prompt,
-                log_fn=log_fn,
-            )
-            if emoji_text is not None:
-                break
-            if attempt < retry_count:
-                log_fn(f"  リトライ {attempt + 1}/{retry_count}")
-                time.sleep(1)
+        if emoji_annotation:
+            for attempt in range(retry_count + 1):
+                emoji_text = _call_llm_emoji(
+                    text, features,
+                    api_provider=api_provider,
+                    api_key=api_key,
+                    api_base_url=api_base_url,
+                    model_name=model_name,
+                    system_prompt=emoji_prompt,
+                    log_fn=log_fn,
+                )
+                if emoji_text is not None:
+                    break
+                if attempt < retry_count:
+                    log_fn(f"  リトライ {attempt + 1}/{retry_count}")
+                    time.sleep(1)
 
         # ── LLM呼び出し2: 音声分析キャプション（caption列・音声分析caption生成が有効な場合のみ） ──
         # VOICE_ANALYSIS_CAPTION_RULESシステムプロンプトのみ使用。
@@ -1107,6 +1286,30 @@ def emoji_caption(
             updated = dict(rec)
             updated["text"] = emoji_text
 
+        # ── LLM呼び出し3: v5音声スタイルcaption（voice_captions/style_captions列） ──
+        # TAG_CAPTION_RULESシステムプロンプトのみ使用。文字起こし内容は渡さない。
+        # v5ではtext列（絵文字caption）を一切変更しない。
+        if tag_analysis:
+            voice_cap, style_cap = ("", "")
+            if features:
+                voice_cap, style_cap = _call_llm_tags(
+                    features,
+                    api_provider=api_provider,
+                    api_key=api_key,
+                    api_base_url=api_base_url,
+                    model_name=model_name,
+                    system_prompt=tag_prompt,
+                    log_fn=log_fn,
+                )
+            if not voice_cap and not style_cap:
+                log_fn("  [WARN] 音声スタイルcaption生成失敗。既存値を維持します。")
+                voice_cap = rec.get("voice_captions", "") or ""
+                style_cap = rec.get("style_captions", "") or ""
+            log_fn(f"  → voice_captions: {voice_cap}")
+            log_fn(f"  → style_captions: {style_cap}")
+            updated["voice_captions"] = voice_cap
+            updated["style_captions"] = style_cap
+
         results.append(updated)
 
     # CSV上書き保存（列仕様は model_version に従う）
@@ -1117,6 +1320,16 @@ def emoji_caption(
             fieldnames.append("caption")
     else:
         fieldnames = [f for f in fieldnames if f != "caption"]
+    if want_caption_pair:
+        # v5: voice/style caption列を持つ。音声分析が無効なら既存値をそのまま維持する
+        for col in V5_CAPTION_COLUMNS:
+            if col not in fieldnames:
+                fieldnames.append(col)
+        for r in results:
+            for col in V5_CAPTION_COLUMNS:
+                r.setdefault(col, "")
+    else:
+        fieldnames = [f for f in fieldnames if f not in V5_CAPTION_COLUMNS]
     if keep_speaker:
         # speaker列がなければ追加（話者ID未入力でもヘッダーは維持）
         if "speaker" not in fieldnames:
@@ -1131,7 +1344,9 @@ def emoji_caption(
         writer.writeheader()
         writer.writerows(results)
 
-    if voice_analysis and keep_speaker:
+    if tag_analysis:
+        mode_label = "v5音声スタイルcaption生成（voice/style列・textは不変）"
+    elif voice_analysis and keep_speaker:
         mode_label = "絵文字キャプション＋音声分析キャプション（speaker列維持）"
     elif voice_analysis:
         mode_label = "絵文字＋音声分析キャプション"
@@ -1230,7 +1445,8 @@ def _add_caption_args(p: argparse.ArgumentParser) -> None:
                    help="caption仕様 'fixed' 時に全ファイルへ付与するcaptionテキスト")
     p.add_argument("--model-version", choices=list(MODEL_VERSION_KEYS), default=None,
                    help="対象モデルバージョン別のmanifest列仕様 "
-                        "(v1/v2=textのみ, v3=+speaker, v3_voicedesign=+caption, v4=+speaker+caption)。"
+                        "(v1/v2=textのみ, v3=+speaker, v3_voicedesign=+caption, v4=+speaker+caption, "
+                        "v5=+speaker+voice_captions+style_captions)。"
                         "未指定時は --voice-design による従来挙動")
     p.add_argument("--caption-source", choices=list(CAPTION_SOURCES), default=None,
                    help="caption列の内容仕様: fixed=固定テキスト / transcript=文字起こしそのまま / "
@@ -1254,15 +1470,21 @@ def _add_emoji_caption_args(p: argparse.ArgumentParser) -> None:
                    help="[互換] VoiceDesignモード: caption列（音声分析）を生成する。省略時はtext列（絵文字）のみ")
     p.add_argument("--model-version", choices=list(MODEL_VERSION_KEYS), default=None,
                    help="対象モデルバージョン。出力CSVの列保持仕様を決める"
-                        "（v4=speaker列維持+caption列、v3=speaker列維持、v1/v2=両方なし）")
+                        "（v4=speaker列維持+caption列、v5=speaker列維持+voice_captions/style_captions列、"
+                        "v3=speaker列維持、v1/v2=両方なし）")
     p.add_argument("--voice-caption", action="store_true",
                    help="caption列を音声分析キャプションで生成・上書きする（caption列を持つバージョンでのみ有効）")
+    p.add_argument("--tag-caption", action="store_true",
+                   help="v5のvoice_captions/style_captions列を音声分析で生成・上書きする（v5でのみ有効。text列は変更しない）")
     p.add_argument("--emoji-prompt-file", default=None,
                    help=f"絵文字キャプション用システムプロンプトtxt "
                         f"[default: {DEFAULT_EMOJI_PROMPT_FILE}]")
     p.add_argument("--voice-prompt-file", default=None,
                    help=f"音声分析キャプション用システムプロンプトtxt "
                         f"[default: {DEFAULT_VOICE_PROMPT_FILE}]")
+    p.add_argument("--tag-prompt-file", default=None,
+                   help=f"v5音声スタイルcaption用システムプロンプトtxt "
+                        f"[default: {DEFAULT_TAG_PROMPT_FILE}]")
 
 
 def main() -> None:
@@ -1366,6 +1588,8 @@ def main() -> None:
             voice_caption=args.voice_caption,
             emoji_prompt_file=args.emoji_prompt_file,
             voice_prompt_file=args.voice_prompt_file,
+            tag_caption=args.tag_caption,
+            tag_prompt_file=args.tag_prompt_file,
         )
 
 
@@ -1604,15 +1828,33 @@ def _launch_gui() -> None:
     # システムプロンプトファイル（外部テキスト参照。既定=gui_setting/内の初期テキスト）
     e_eprompt = tk.StringVar(value=str(DEFAULT_EMOJI_PROMPT_FILE))
     e_vprompt = tk.StringVar(value=str(DEFAULT_VOICE_PROMPT_FILE))
+    e_tprompt = tk.StringVar(value=str(DEFAULT_TAG_PROMPT_FILE))
     for i, (lbl, var) in enumerate([
         ("システムプロンプト(絵文字)ファイル", e_eprompt),
         ("システムプロンプト(音声分析)ファイル", e_vprompt),
+        ("システムプロンプト(v5音声スタイル)ファイル", e_tprompt),
     ], start=2):
         ent = tk.Entry(ef, textvariable=var, width=50)
         b = tk.Button(ef, text="参照",
                       command=lambda v=var: _browse_file(v, [("テキスト", "*.txt"), ("All", "*.*")]))
         _row(ef, lbl, ent, i)
         b.grid(row=i, column=2, padx=5)
+
+    # 対象モデルバージョン・caption生成設定（未指定=従来動作のまま）
+    e_modelver = tk.StringVar(value="")
+    e_voicecap = tk.BooleanVar(value=False)
+    e_tagcap = tk.BooleanVar(value=False)
+    ver_combo = ttk.Combobox(ef, textvariable=e_modelver, width=15, state="readonly",
+                             values=[""] + list(MODEL_VERSION_KEYS))
+    _row(ef, "対象モデルバージョン（空=従来動作）", ver_combo, 5)
+    tk.Checkbutton(
+        ef, text="v3-VoiceDesign/v4: caption列を音声分析で生成（--voice-caption）",
+        variable=e_voicecap,
+    ).grid(row=6, column=0, columnspan=3, sticky="w", padx=4)
+    tk.Checkbutton(
+        ef, text="v5: voice/style caption列を音声分析で生成（--tag-caption。text列は変更しない）",
+        variable=e_tagcap,
+    ).grid(row=7, column=0, columnspan=3, sticky="w", padx=4)
 
     # API設定フレーム
     af = ttk.LabelFrame(tab_emoji, text="API設定", padding=8)
@@ -1719,8 +1961,12 @@ def _launch_gui() -> None:
                 api_key=e_apikey.get(),
                 api_base_url=e_baseurl.get(),
                 model_name=e_model.get(),
+                model_version=e_modelver.get().strip() or None,
+                voice_caption=e_voicecap.get(),
+                tag_caption=e_tagcap.get(),
                 emoji_prompt_file=e_eprompt.get().strip() or None,
                 voice_prompt_file=e_vprompt.get().strip() or None,
+                tag_prompt_file=e_tprompt.get().strip() or None,
                 log_fn=e_log,
             )
         threading.Thread(target=task, daemon=True).start()

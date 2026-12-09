@@ -2,7 +2,7 @@
 
 > **フォーク版の注記**（本文由正文は上流 v5 ドキュメントと同じ）
 > - この文書の v5 学習手順は本フォークでもそのまま使えます（`train.py --config configs/train_v5_*.yaml` は入口で検出され上流学習パイプラインへ委譲されます）。v1〜v4 の学習はレガシー経路（`irodori_tts/legacy_v4/`）で、ここでは扱いません。
-> - この文書のマニフェスト（`voice_captions` / `style_captions`）は、本リポジトリの `prepare_manifest.py`（フォーク旧版・`model_v5` モード無し）では直接生成できません。`model_v4` モードで潜在とマニフェストを生成してから、各行へこれら 2 キーを追補してください（手順は README「学習フロー」参照）。
+> - この文書のマニフェスト（`voice_captions` / `style_captions`）は、本リポジトリの `prepare_manifest.py --mode model_v5` で直接生成できます（`--voice-caption-column` / `--style-caption-column` で CSV 側の列名を指定。既定は `voice_captions` / `style_captions`）。🎙️ Dataset作成タブで対象モデルバージョン=v5 とすると同じ列名付きの `metadata.csv` が作れ、v5音声スタイルcaption列は音声分析工程（LLM）で自動生成されます。GUI のデータ前処理タブはモード=model_v5 を選択してください。
 > - EMA・Early Stopping・メトリクスログ等のフォーク共通学習機能はレガシー経路専用で、v5 パイプラインでは利用できません。LoRA 学習はフォーク固有の `lora_train.py` が v5 base にも対応しています（既定は上流プリセット `diffusion_attn` / 対象 `auto`、プリセット `configs/train_v5_small_lora.yaml`）。
 
 This guide covers preparing data, training Irodori-TTS v5 in its three phases, fine-tuning

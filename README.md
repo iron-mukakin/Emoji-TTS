@@ -67,7 +67,7 @@ The loaded checkpoint's metadata (`model_config` / `text_encoder_config_json` / 
 **Notes**
 
 - **Quantized checkpoints** (torchao format, e.g. `Aratako/Irodori-TTS-v5-Small-Quantized` or `Aratako/Irodori-TTS-v4-Small-Quantized`) are **inference-only**. Loading them requires `uv sync --extra quantization` (torchao). They cannot be used with `--init-checkpoint` for training — train on the full-precision base, merge, then quantize.
-- Manifest preparation modes (`prepare_manifest.py` / Prepare Manifest tab): `model_v1` (dim128) / `model_v2` / `model_v3` / `model_v4` (default; speaker + caption columns) / `voice_design` (caption column required). **There is no `model_v5` mode yet**, but the dim32 latents are shared with v5: generate a manifest with `model_v4` and add `voice_captions` / `style_captions` to each row (see the [v5 training workflow](#v5-training-workflow)).
+- Manifest preparation modes (`prepare_manifest.py` / Prepare Manifest tab): `model_v1` (dim128) / `model_v2` / `model_v3` / `model_v4` (default; speaker + caption columns) / `model_v5` (speaker + voice/style caption columns) / `voice_design` (caption column required). For v5 training use `model_v5` mode (dim32 latents are shared with v4; the Dataset Creation tab's v5 CSV can be used as input directly — see the [v5 training workflow](#v5-training-workflow)).
 - Training configs can set `use_caption_condition`, `use_duration_predictor`, `text_encoder_type: pretrained`, etc. in the `model:` section of the YAML (v1–v4 legacy path). v5 training configs follow the upstream schema ([docs/parameters.md](docs/parameters.md)).
 - **v4-Large training configs** — `configs/train_v4_large.yaml` / `configs/train_v4_large_duration.yaml` are bundled (pretrained text encoder `google/t5gemma-2-1b-1b`, Muon for both the main model and the pretrained text encoder). The upstream HF release is still forthcoming, so only the configs are provided (no model code changes required).
 - **MeanFlow checkpoints** — checkpoints produced by distillation carry `flow_parameterization: meanflow` in their metadata; inference (infer.py / Gradio) automatically uses the 4 NFE sampler. Runtime CFG is ignored (CFG is fused into the teacher target during training). For v5 use `configs/train_v5_small_meanflow.yaml`; for v4.1, `configs/train_v4_small_meanflow.yaml` (legacy details in `docs/meanflow.md`).
@@ -335,13 +335,14 @@ Data sources: local CSV (`audiofolder` format), local JSONL, or Hugging Face dat
 
 | Mode | Codec | Description |
 |---|---|---|
+| `model_v5` | dim32 | Speaker + voice_captions/style_captions columns, for v5-Small / v5.1 (custom column names via the Caption field as "voiceCol,styleCol"; standard names by default) |
 | `model_v4` | dim32 (default) | Speaker + caption columns, for v4-Small / v4.1-Small |
 | `model_v3` | dim32 | Speaker-conditioned, for v3 models |
 | `model_v2` | dim32 | Speaker-conditioned, for v2 models |
 | `model_v1` | dim128 | Speaker-conditioned, for v1 models |
 | `voice_design` | dim32 | Caption-conditioned (caption column required) |
 
-> **v5 manifests**: There is no `model_v5` mode yet. For v5 training, generate latents (dim32 is shared with v5) and a manifest with `model_v4` mode, then add `voice_captions` / `style_captions` (lists of strings) to each row. See the [v5 training workflow](#v5-training-workflow).
+> **v5 manifests**: `model_v5` mode writes `voice_captions` / `style_captions` (lists of strings) directly. The Dataset Creation tab with model version = v5 produces a `metadata.csv` with the same column names (see the [v5 training workflow](#v5-training-workflow)).
 
 ```bash
 # CLI equivalent
@@ -441,7 +442,7 @@ In the Inference tab, the **LoRA Disabled Modules** field zeroes out selected Lo
 |---|---|
 | Whisper model | `tiny` / `base` / `small` / `medium` / `large-v3` |
 | Language | Language code (e.g. `ja`) or auto-detect |
-| Speaker field mode | `speaker` (speaker_id column) or `caption` (VoiceDesign mode) |
+| Model version | v1–v5. Decides output CSV column layout (v4 = speaker+caption columns, v5 = speaker+voice_captions/style_captions columns) |
 | Output format | `CSV` or `JSONL` |
 
 **Pipeline** — Runs slice → caption in sequence.
@@ -449,6 +450,8 @@ In the Inference tab, the **LoRA Disabled Modules** field zeroes out selected Lo
 **Emoji Caption** — Extracts acoustic features (pitch, energy, speech rate, MFCC delta, ZCR) per segment and calls an LLM API to annotate text with Irodori-TTS compatible emotion emojis. Supported APIs: `lm_studio` / `groq` / `openai` / `together`.
 
 **Voice Analysis Caption (VoiceDesign)** — In VoiceDesign mode, a second LLM pass generates a voice-quality caption (`caption` column) from acoustic features only (no spoken content).
+
+**v5 voice/style captions** — With model version = v5, an LLM pass generates the `voice_captions` (what the voice sounds like) and `style_captions` (how it is spoken) columns from acoustic features only. The text column (emoji captions) is left unchanged. The system prompt comes from `gui_setting/system_prompt_tag.txt` (overridable in the ⚙️ Settings tab). The resulting CSV feeds the Prepare Manifest tab's `model_v5` mode directly.
 
 > Emoji Caption requires CSV output and runs automatically after the main captioning job.
 
@@ -511,7 +514,7 @@ Shows fork build information (version from the version ledger, environment info)
 
 The full procedure is in [docs/training.md](docs/training.md) and the config keys in [docs/parameters.md](docs/parameters.md) (v5 configs follow the upstream schema).
 
-1. **Prepare the manifest.** `prepare_manifest.py` has no `model_v5` mode, so generate the DACVAE latents (dim32 is shared with v5) and a manifest with `model_v4` mode, then add `voice_captions` / `style_captions` (lists of strings; multiple candidates allowed) to each row. The `speaker_id` written for reference-audio training can be kept as-is.
+1. **Prepare the manifest.** `prepare_manifest.py --mode model_v5` generates the DACVAE latents (dim32) and a manifest with `voice_captions` / `style_captions` (lists of strings; multiple candidates allowed) directly. CSV column names are set with `--voice-caption-column` / `--style-caption-column` (standard names by default). The CSV produced by the Dataset Creation tab (model version = v5) can be used as-is. The `speaker_id` written for reference-audio training can be kept as-is.
 
 ```json
 {"text": "こんにちは", "latent_path": "my_manifest/latents/00001.pt", "speaker_id": "myorg/my_dataset:speaker_001", "num_frames": 750, "voice_captions": ["落ち着いた低めの声の男性"], "style_captions": ["穏やかに、ゆっくりと"]}
@@ -547,9 +550,12 @@ uv run python train.py \
 uv run python prepare_manifest.py \
   --dataset myorg/my_dataset \
   --split train \
+  --mode model_v5 \
   --audio-column audio \
   --text-column text \
   --speaker-column speaker \
+  --voice-caption-column voice_captions \
+  --style-caption-column style_captions \
   --output-manifest my_manifest/train_manifest.jsonl \
   --latent-dir my_manifest/latents \
   --device cuda
@@ -613,8 +619,8 @@ Irodori-TTS/
 ├── infer.py                              # CLI inference (generation auto-detected)
 ├── gradio_app.py                         # Gradio web UI (all features)
 ├── mani_gui.py                           # Simple manifest GUI (superseded → use the Prepare Manifest tab)
-├── prepare_manifest.py                   # Audio → DACVAE latent preprocessing (model_v1–v4 / voice_design modes)
-├── dataset_tools.py                      # Slice / Whisper caption / emoji & voice-analysis captions
+├── prepare_manifest.py                   # Audio → DACVAE latent preprocessing (model_v1–v5 / voice_design modes)
+├── dataset_tools.py                      # Slice / Whisper caption / emoji, voice-analysis, v5 voice/style captions
 ├── merge.py                              # Model merge (per-generation group tables, cross-generation rejected)
 ├── lora_merge.py                         # LoRA adapter merge / bake-in (adapter generation detected)
 ├── convert_checkpoint_to_safetensors.py  # .pt → .safetensors (v5 = upstream version, v1–v4 routed to legacy)

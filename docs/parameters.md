@@ -2,7 +2,7 @@
 
 > **フォーク版の注記**（本文由正文は上流 v5 ドキュメントと同じ）
 > - この文書は **v5 世代**のリファレンスです。v1〜v4（レガシー経路 `irodori_tts/legacy_v4/`）のオプションは本フォーク固有でここでは扱いません。レガシー経路のオプションは README の「推論パラメータ」「設定リファレンス」節を参照してください。
-> - 本リポジトリの `prepare_manifest.py` はフォーク旧版で、`model_v5` モードも voice/style caption 列オプションもありません。v5 マニフェストは `model_v4` モードで生成してから各行へ `voice_captions` / `style_captions`（文字列配列）を追補します（手順は README「学習フロー」参照）。
+> - 本リポジトリの `prepare_manifest.py` は v5 対応済みで、`--mode model_v5` と `--voice-caption-column` / `--style-caption-column`（既定: `voice_captions` / `style_captions`）を受け付けます。v5 マニフェストの生成・列の扱いは正文どおりです（GUI 操作の手順は README「学習フロー」参照）。
 > - `train.py` / `lora_train.py` / `infer.py` は入口でチェックポイント・config の世代を判定し、v5 はこの文書の経路、v1〜v4 はレガシー経路へ振り分けます。EMA・Early Stopping・メトリクスログなどフォーク固有の学習オプションはレガシー経路専用で、v5 パイプラインではこれらの CLI オプションは拒否されます。
 
 This document lists every setting of Irodori-TTS v5: the three sections of a training

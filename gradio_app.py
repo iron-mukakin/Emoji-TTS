@@ -116,6 +116,7 @@ GUI_SETTING_DIR           = BASE_DIR / "gui_setting"
 GUI_SETTINGS_TEMP         = GUI_SETTING_DIR / "gui_settings_temp.json"
 DEFAULT_EMOJI_PROMPT_FILE = dataset_tools.DEFAULT_EMOJI_PROMPT_FILE
 DEFAULT_VOICE_PROMPT_FILE = dataset_tools.DEFAULT_VOICE_PROMPT_FILE
+DEFAULT_TAG_PROMPT_FILE   = dataset_tools.DEFAULT_TAG_PROMPT_FILE
 
 # ─────────────────────────────────────────────────────────────────────────────
 # グローバルプロセス管理（学習・前処理の排他制御）
@@ -1392,7 +1393,7 @@ def _build_manifest_command(
 
     mode = str(prepare_mode).strip().lower()
     auto_codec_repo = str(codec_repo).strip()
-    if mode in {"model_v4", "model_v3", "model_v2", "voice_design"}:
+    if mode in {"model_v5", "model_v4", "model_v3", "model_v2", "voice_design"}:
         auto_codec_repo = "Aratako/Semantic-DACVAE-Japanese-32dim"
     elif mode == "model_v1":
         auto_codec_repo = "facebook/dacvae-watermarked"
@@ -1407,7 +1408,26 @@ def _build_manifest_command(
         "--device",          _s(device, "cpu"),
         "--codec-repo",      auto_codec_repo,
     ]
-    if mode == "voice_design":
+    if mode == "model_v5":
+        # v5: v5コアcodec + voice_captions/style_captions 列（Dataset作成タブの v5 出力と同名）
+        # caption_col欄は v5では caption列指定に使用: 空=標準列名, "voice列,style列"=個別指定,
+        # 1語のみ=voice列のみ使用（style captionなし）
+        cmd += ["--mode", "model_v5"]
+        spk = _s(speaker_col)
+        if spk:
+            cmd += ["--speaker-column", spk]
+        cap = _s(caption_col)
+        if cap:
+            parts = [p.strip() for p in cap.split(",") if p.strip()]
+            if len(parts) >= 2:
+                cmd += ["--voice-caption-column", parts[0],
+                        "--style-caption-column", parts[1]]
+            elif len(parts) == 1:
+                cmd += ["--voice-caption-column", parts[0]]
+        else:
+            cmd += ["--voice-caption-column", "voice_captions",
+                    "--style-caption-column", "style_captions"]
+    elif mode == "voice_design":
         cap = _s(caption_col)
         if cap:
             cmd += ["--caption-column", cap]
@@ -1426,7 +1446,9 @@ def _build_manifest_command(
     return cmd
 
 
-def _validate_local_meta_columns(data_source_mode, dataset_path, speaker_col, caption_col) -> str | None:
+def _validate_local_meta_columns(
+    data_source_mode, dataset_path, speaker_col, caption_col, prepare_mode=None,
+) -> str | None:
     """ローカルデータソースのメタデータ（metadata.csv/jsonl）列名を実行前に事前検証する。
 
     UI の初期値や古い自動補完値がそのまま渡ると prepare_manifest.py の内部で
@@ -1445,6 +1467,16 @@ def _validate_local_meta_columns(data_source_mode, dataset_path, speaker_col, ca
         col = str(col or "").strip()
         if col and col not in mapped:
             problems.append(f"{label}列 '{col}' がメタデータに存在しません")
+    if str(prepare_mode or "").strip().lower() == "model_v5" and not str(caption_col or "").strip():
+        # model_v5 は標準列名 voice_captions/style_captions を使う（省略時はデフォルト指定）
+        missing = [c for c in ("voice_captions", "style_captions") if c not in mapped]
+        if missing:
+            problems.append(
+                f"v5 caption列 {missing} がメタデータに存在しません。"
+                "🎙️ Dataset作成タブで対象モデルバージョン=v5として作成するか、"
+                "CSVへ列を追加してください。"
+                "列名が異なる場合は列名設定のCaption欄に「voice列,style列」形式で指定できます。"
+            )
     if not problems:
         return None
     return (
@@ -1474,7 +1506,8 @@ def _run_manifest(
         output_manifest, latent_dir, device, codec_repo,
     )
     cmd_str = " ".join(cmd_list)
-    col_error = _validate_local_meta_columns(data_source_mode, dataset, speaker_col, caption_col)
+    col_error = _validate_local_meta_columns(data_source_mode, dataset, speaker_col, caption_col,
+                                             prepare_mode)
     if col_error:
         return col_error, cmd_str
     with _proc_lock:
@@ -2072,6 +2105,7 @@ _DS_VERSION_CHOICES = [
     ("v3: +話者ID列（参照音声学習）", "v3"),
     ("v3-VoiceDesign: +caption列", "v3_voicedesign"),
     ("v4/v4.1: 話者ID+caption列（同時学習・推奨）", "v4"),
+    ("v5/v5.1: 話者ID+voice/style caption列（音声分析caption・v5コア）", "v5"),
 ]
 
 # caption列の内容仕様（プルダウンで選択）
@@ -2082,10 +2116,10 @@ _DS_CAPTION_SPEC_CHOICES = [
 ]
 
 
-def _ds_wanted_columns(model_version_value: str) -> tuple[bool, bool]:
-    """選択されたモデルバージョンから (speaker列, caption列) の要否を解決。"""
+def _ds_wanted_columns(model_version_value: str) -> tuple[bool, bool, bool]:
+    """選択されたモデルバージョンから (speaker列, caption列, voice/style caption列) の要否を解決。"""
     cols = dataset_tools.MANIFEST_COLUMNS_FOR_VERSION.get(str(model_version_value).strip(), ())
-    return ("speaker" in cols, "caption" in cols)
+    return ("speaker" in cols, "caption" in cols, "voice_captions" in cols)
 
 
 def _ds_manifest_path(kw: dict) -> Path:
@@ -2095,18 +2129,22 @@ def _ds_manifest_path(kw: dict) -> Path:
 
 def _ds_version_info_text(model_version_value: str) -> str:
     """選択中モデルバージョンのmanifest列仕様説明文（UI表示用）。"""
-    want_speaker, want_caption = _ds_wanted_columns(model_version_value)
+    want_speaker, want_caption, want_caption_pair = _ds_wanted_columns(model_version_value)
     cols = "file_name,text"
     if want_speaker:
         cols += ",speaker"
     if want_caption:
         cols += ",caption"
+    if want_caption_pair:
+        cols += ",voice_captions,style_captions"
     notes = {
         "v1": "v1はtext列のみ使用（speaker/caption列なし・dim128）",
         "v2": "v2はtext列のみ使用（speaker/caption列なし・dim32）",
         "v3": "v3は参照音声で話者を条件付け（speaker列）",
         "v3_voicedesign": "v3-VoiceDesignはcaption列で声質・スタイルを条件付け",
         "v4": "v4/v4.1は話者IDとcaptionを同時に使用（参照音声+caption+話者トークン）",
+        "v5": "v5/v5.1は話者IDとvoice_captions/style_captions列を使用"
+              "（声質・話し方を音声分析captionで条件付け。text列はそのまま）",
     }
     note = notes.get(str(model_version_value).strip(), "")
     return f"出力列: {cols}" + (f"　※ {note}" if note else "")
@@ -2154,9 +2192,13 @@ def _validate_dataset_request(kw: dict) -> tuple[list[str], list[str]]:
         mv = str(kw.get("model_version") or "").strip()
         if mv and mv not in dataset_tools.MODEL_VERSION_KEYS:
             errors.append(f"未知のモデルバージョンです: {mv}")
-        want_speaker, want_caption = _ds_wanted_columns(mv)
+        want_speaker, want_caption, want_caption_pair = _ds_wanted_columns(mv)
         spec = str(kw.get("caption_spec") or "").strip()
-        if want_caption:
+        if want_caption_pair:
+            # v5: voice/style caption列は音声分析工程（CSV経由）でのみ埋められる
+            if str(kw["output_format"]).strip() != "CSV":
+                errors.append("v5のvoice/style caption列はCSV形式のみ対応です。出力形式をCSVにしてください")
+        elif want_caption:
             if spec not in dataset_tools.CAPTION_SOURCES:
                 errors.append("caption列仕様を選択してください")
             elif spec == "fixed" and not str(kw.get("caption_text") or "").strip():
@@ -2263,7 +2305,7 @@ def _ds_column_args(kw: dict) -> list[str]:
     if not mv:
         return args
     args += ["--model-version", mv]
-    want_speaker, want_caption = _ds_wanted_columns(mv)
+    want_speaker, want_caption, _want_caption_pair = _ds_wanted_columns(mv)
     if want_speaker:
         speaker_value = str(kw.get("speaker_id") or "").strip()
         if speaker_value:
@@ -2395,6 +2437,7 @@ def _run_emoji_caption_inline(
     api_key: str = "",
     model_version_value: str = "",
     voice_caption: bool = False,
+    tag_caption: bool = False,
 ) -> None:
     global _DS_PROC, _DS_LOG_PATH
 
@@ -2410,7 +2453,9 @@ def _run_emoji_caption_inline(
         cmd += ["--api-key", str(api_key).strip()]
     if str(model_version_value).strip():
         cmd += ["--model-version", str(model_version_value).strip()]
-        if voice_caption:
+        if tag_caption:
+            cmd += ["--tag-caption"]
+        elif voice_caption:
             cmd += ["--voice-caption"]
     elif voice_caption:
         cmd += ["--voice-design"]
@@ -2418,10 +2463,13 @@ def _run_emoji_caption_inline(
     # システムプロンプトファイル（⚙️設定タブで指定したパス。既定=gui_setting/内の初期テキスト）
     emoji_pf = str(_PROMPT_FILES.get("emoji") or "").strip()
     voice_pf = str(_PROMPT_FILES.get("voice") or "").strip()
+    tag_pf   = str(_PROMPT_FILES.get("tag") or "").strip()
     if emoji_pf:
         cmd += ["--emoji-prompt-file", emoji_pf]
     if voice_pf:
         cmd += ["--voice-prompt-file", voice_pf]
+    if tag_pf:
+        cmd += ["--tag-prompt-file", tag_pf]
 
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
@@ -2890,6 +2938,7 @@ def _load_gui_settings() -> dict:
     _PROMPT_FILES.clear()
     _PROMPT_FILES["emoji"] = str(_GUI_SETTINGS.get("emoji_prompt_file") or DEFAULT_EMOJI_PROMPT_FILE)
     _PROMPT_FILES["voice"] = str(_GUI_SETTINGS.get("voice_prompt_file") or DEFAULT_VOICE_PROMPT_FILE)
+    _PROMPT_FILES["tag"]   = str(_GUI_SETTINGS.get("tag_prompt_file") or DEFAULT_TAG_PROMPT_FILE)
     return _GUI_SETTINGS
 
 
@@ -4184,9 +4233,10 @@ def build_ui() -> gr.Blocks:
                 )
                 pm_prepare_mode = gr.Dropdown(
                     label="モード",
-                    choices=["model_v4", "model_v3", "model_v2", "model_v1", "voice_design"],
+                    choices=["model_v5", "model_v4", "model_v3", "model_v2", "model_v1", "voice_design"],
                     value="model_v4",
-                    info="model_v4=v4/v4.1用 dim32 + caption列（推奨）, model_v3=dim32, model_v2=dim32, model_v1=dim128, voice_design=dim32 + caption列",
+                    info="model_v5=v5/v5.1用 dim32 + voice/style caption列, model_v4=v4/v4.1用 dim32 + caption列, "
+                         "model_v3=dim32, model_v2=dim32, model_v1=dim128, voice_design=dim32 + caption列",
                 )
 
                 with gr.Group() as pm_local_group:
@@ -4269,12 +4319,18 @@ def build_ui() -> gr.Blocks:
                     mode_key = str(mode).strip().lower()
                     is_voice = mode_key == "voice_design"
                     is_v4 = mode_key == "model_v4"
+                    is_v5 = mode_key == "model_v5"
                     codec_repo = (
                         "facebook/dacvae-watermarked"
                         if mode_key == "model_v1"
                         else "Aratako/Semantic-DACVAE-Japanese-32dim"
                     )
-                    if is_v4:
+                    if is_v5:
+                        status = (
+                            "model_v5: speaker列は任意 / v5 caption列は標準列名 voice_captions,style_captions "
+                            "（列名が異なる場合はCaption欄に「voice列,style列」形式で指定） / codec dim32 (v5/v5.1)"
+                        )
+                    elif is_v4:
                         status = "model_v4: speaker/caption列は任意（メタデータにある列は自動補完） / codec dim32 (v4/v4.1推奨)"
                     elif is_voice:
                         status = "voice_design: caption列を使用 / codec dim32"
@@ -4289,7 +4345,7 @@ def build_ui() -> gr.Blocks:
                             visible=(not is_voice), interactive=(not is_voice),
                             value="" if is_voice else None,
                         ),
-                        gr.update(visible=(is_voice or is_v4)),
+                        gr.update(visible=(is_voice or is_v4 or is_v5)),
                         gr.update(value=codec_repo),
                         status,
                     )
@@ -5410,9 +5466,10 @@ def build_ui() -> gr.Blocks:
                 # モデルバージョン・caption仕様の切り替えに合わせ、入力欄の表示と
                 # 音声分析caption（acoustic）時の絵文字キャプション有効化を連動させる
                 def _on_ds_version_spec_change(model_ver, caption_spec):
-                    want_speaker, want_caption = _ds_wanted_columns(str(model_ver or "").strip())
+                    want_speaker, want_caption, want_caption_pair = _ds_wanted_columns(str(model_ver or "").strip())
                     spec = str(caption_spec or "").strip()
-                    force_ec = want_caption and spec == "acoustic"
+                    # v5のvoice/style caption列は音声分析工程で必ず埋めるため自動で有効化
+                    force_ec = (want_caption and spec == "acoustic") or want_caption_pair
                     return (
                         gr.update(visible=want_speaker),
                         gr.update(visible=want_caption),
@@ -5458,11 +5515,13 @@ def build_ui() -> gr.Blocks:
 
                     kw = dict(zip(_DS_ARG_NAMES, base_args))
                     mv = str(kw.get("model_version") or "").strip()
-                    want_speaker, want_caption = _ds_wanted_columns(mv)
+                    want_speaker, want_caption, want_caption_pair = _ds_wanted_columns(mv)
                     caption_spec_ = str(kw.get("caption_spec") or "").strip()
                     # caption仕様が音声分析なら絵文字キャプション工程が必須（ガードレールで自動有効化）
                     need_voice_caption = want_caption and caption_spec_ == "acoustic"
-                    if need_voice_caption and not ec_enabled_:
+                    # v5: voice/style caption列は音声分析工程で生成する（text列は変更しない）
+                    need_tag_caption = want_caption_pair
+                    if (need_voice_caption or need_tag_caption) and not ec_enabled_:
                         ec_enabled_ = True
 
                     status, cmd = _start_dataset_job(*base_args)
@@ -5483,7 +5542,8 @@ def build_ui() -> gr.Blocks:
 
                             def _wait_and_emoji(csv_path=csv_path, wav_dir_=wav_dir_,
                                                 ec_api_=ec_api_, ec_api_key_=ec_api_key_,
-                                                mv_=mv, voice_cap=need_voice_caption):
+                                                mv_=mv, voice_cap=need_voice_caption,
+                                                tag_cap=need_tag_caption):
                                 while True:
                                     with _DS_LOG_LOCK:
                                         proc = _DS_PROC
@@ -5496,10 +5556,13 @@ def build_ui() -> gr.Blocks:
                                     _run_emoji_caption_inline(
                                         csv_path, wav_dir_, ec_api_, ec_api_key_,
                                         model_version_value=mv_, voice_caption=voice_cap,
+                                        tag_caption=tag_cap,
                                     )
 
                             threading.Thread(target=_wait_and_emoji, daemon=True).start()
-                            if need_voice_caption:
+                            if need_tag_caption:
+                                status += f"\n🎼 v5音声スタイルcaption生成（voice/style列・text列は不変）: 完了後に自動実行します（API: {ec_api_}）"
+                            elif need_voice_caption:
                                 status += f"\n🎭 絵文字キャプション（text列）＋音声分析キャプション（caption列）: 完了後に自動実行します（API: {ec_api_}）"
                             else:
                                 kept = "speaker/caption列" if (want_speaker and want_caption) else \
@@ -6353,7 +6416,7 @@ def build_ui() -> gr.Blocks:
 
                 gr.Markdown("### システムプロンプトファイル")
                 gr.Markdown(
-                    "絵文字キャプション / 音声分析キャプションのシステムプロンプトは"
+                    "絵文字キャプション / 音声分析キャプション / v5音声スタイルcaptionのシステムプロンプトは"
                     "外部テキストファイルから読み込みます。空欄の場合は `gui_setting/` 内の"
                     "既定ファイルを使用します。指定パスは temp 設定ファイルに保存され、"
                     "次回起動時も復元されます。🎙️ Dataset作成タブの絵文字キャプション実行時に使用されます。"
@@ -6367,6 +6430,10 @@ def build_ui() -> gr.Blocks:
                         label="音声分析キャプション用システムプロンプトファイル (.txt)",
                         value=_PROMPT_FILES.get("voice", str(DEFAULT_VOICE_PROMPT_FILE)),
                     )
+                    tag_prompt_file_tb = gr.Textbox(
+                        label="v5音声スタイルcaption用システムプロンプトファイル (.txt)",
+                        value=_PROMPT_FILES.get("tag", str(DEFAULT_TAG_PROMPT_FILE)),
+                    )
                 prompt_check_btn = gr.Button("📄 指定ファイルの内容を確認")
                 prompt_check_md = gr.Markdown()
 
@@ -6375,13 +6442,15 @@ def build_ui() -> gr.Blocks:
                     _PROMPT_FILES[kind] = val
                     _remember_setting(f"{kind}_prompt_file", val)
 
-                def _check_prompt_files(emoji_path: str, voice_path: str) -> str:
+                def _check_prompt_files(emoji_path: str, voice_path: str, tag_path: str) -> str:
                     _on_prompt_path("emoji", DEFAULT_EMOJI_PROMPT_FILE, emoji_path)
                     _on_prompt_path("voice", DEFAULT_VOICE_PROMPT_FILE, voice_path)
+                    _on_prompt_path("tag", DEFAULT_TAG_PROMPT_FILE, tag_path)
                     out: list[str] = []
                     for label, kind, default_file in (
                         ("EMOJI_ANNOTATIONS", "emoji", DEFAULT_EMOJI_PROMPT_FILE),
                         ("VOICE_ANALYSIS_CAPTION_RULES", "voice", DEFAULT_VOICE_PROMPT_FILE),
+                        ("TAG_CAPTION_RULES", "tag", DEFAULT_TAG_PROMPT_FILE),
                     ):
                         path = _PROMPT_FILES[kind]
                         try:
@@ -6398,7 +6467,7 @@ def build_ui() -> gr.Blocks:
 
                 prompt_check_btn.click(
                     _check_prompt_files,
-                    inputs=[emoji_prompt_file_tb, voice_prompt_file_tb],
+                    inputs=[emoji_prompt_file_tb, voice_prompt_file_tb, tag_prompt_file_tb],
                     outputs=[prompt_check_md],
                 )
                 emoji_prompt_file_tb.change(
@@ -6408,6 +6477,10 @@ def build_ui() -> gr.Blocks:
                 voice_prompt_file_tb.change(
                     lambda v: _on_prompt_path("voice", DEFAULT_VOICE_PROMPT_FILE, v),
                     inputs=[voice_prompt_file_tb], outputs=None,
+                )
+                tag_prompt_file_tb.change(
+                    lambda v: _on_prompt_path("tag", DEFAULT_TAG_PROMPT_FILE, v),
+                    inputs=[tag_prompt_file_tb], outputs=None,
                 )
 
                 gr.Markdown("### 外観")

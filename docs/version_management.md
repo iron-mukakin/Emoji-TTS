@@ -2,7 +2,7 @@
 
 この文書はフォーク独自のリポジトリ管理用で、上流 Irodori-TTS の版数とは別系統です。
 
-- **現在のフォーク版: v2.45**（2026-12-09、v5対応 6/6 込み）
+- **現在のフォーク版: v2.51**（2026-12-09、v5対応 7/7 込み）
 - 版数の単一定義源: `irodori_tts/model_version.py` の `FORK_VERSION`
 - 表示箇所: Gradio ヘッダー・⚙️設定タブの環境情報、`infer.py` / `train.py` / `lora_train.py` / `prepare_manifest.py` / GUI 起動時のコンソール表記
 
@@ -73,7 +73,8 @@ v5 は上流由来の `irodori_tts/` コア、v1〜v4 は `irodori_tts/legacy_v4
 | **2.35** | 作業ツリー（v5対応 4/6） | 2026-12-09 | v5対応(4/6): merge.py に v5 部分マージ グループ表（text_backbone/caption/style/prefix/duration 追加、text/speaker 等は v4 共通名維持）と model_config・キーからの表選択、チェックポイント世代共通読込 _read_checkpoint_meta、v5 形式保存 save_merged_v5（config_json+text_encoder_config_json・tokenizer/ 同梱）、世代違い（v5↔v1〜v4）の明示拒否、blocks.* 条件キーの判定をモジュールパス基準に修正（旧実装では .weight 付きキーに一度も一致せず、v4 の text/speaker 分担が文書通り効ようになる）。lora_merge.py はアダプタ世代判定（_full の trainer_state.pt model_config→v5 固有キー）と世代違い拒否・v5 表使用で対応。convert_checkpoint_to_safetensors.py は上流 v5 版（.pt/LoRAアダプタ焼込み+tokenizer同梱）を採用し、v1〜v4 の .pt は irodori_tts/legacy_v4/convert_checkpoint_to_safetensors.py（旧実装移設・挙動不変）へ振り分け。テスト: tests/test_merge_v5.py 追加、test_training_v5_e2e.py に変換・推論ステップ復元（DDP はそのブロックのみ条件実行化） | 追随 | +0.05 |
 | **2.40** | 作業ツリー（v5対応 5/6） | 2026-12-09 | v5対応(5/6): ルート quantize_checkpoint.py を上流 v5 版として追加（torchao 量子化。世代判定し v1〜v4 入力は irodori_tts/legacy_v4/quantize_checkpoint.py の旧経路へ振り分け、旧CLIも維持）。Gradio 量子化タブはディスパッチ入口へ接続し、実行結果にモデル世代と量子化経路を表示。スピーカー登録 _run_create_speaker は選択チェックポイントの世代に対応するランタイムキャッシュ（v5/legacy_v4 は独立）を参照するよう修正、ModelConfig からの世代判定に prefix_dim を反映（v5 ラベル表示）。Speaker Inversion は形式共通のため説明表示を v4系・v5 対応へ更新（推論側の ref_embed 接続は 1/6 済み）。テスト: tests/test_quantize_v5.py 追加（世代判定・legacy 委譲・tiny v5 の実量子化→推論読み込み往復） | 追随 | +0.05 |
 | **2.45** | 作業ツリー（v5対応 6/6） | 2026-12-09 | v5対応(6/6): README.md / README_ja.md を v5 実装状況へ全面更新（v5 機能一覧・モデル対応表に v5-Small 行・v5 アーキテクチャ節・推論パラメータの共通/v5固有/レガシー固有分離・v5 推論・学習例（マニフェスト追補手順）・Gradio タブ記述の現状化・プロジェクト構成の現状化・ドキュメント索引）。上流 docs/parameters.md・docs/training.md を同梱し冒頭にフォーク版注記（prepare_manifest に model_v5 モード無し・train.py 世代ディスパッチ・EMA 等はレガシー経路専用）。docs/EMOJI_ANNOTATIONS.md に適用範囲注記（v1〜v4 専用・v5 はインラインタグ）。開発用ファイル の one-shot ヘルパ 6件を整理削除 | 追随（仕上げ） | +0.05 |
+| **2.51** | 作業ツリー（v5対応 7/7） | 2026-12-09 | v5対応(7/7): データセットツールの v5 caption 対応。dataset_tools.py: マニフェスト列仕様に v5（speaker+voice_captions/style_captions）追加とガードレール、emoji_caption の --tag-caption/--tag-prompt-file（音響特徴のみから voice/style caption を生成する音声分析工程。text 列は不変、失败時は既存値維持）、tkinter GUI に対象モデルバージョン・caption生成チェック。gui_setting/system_prompt_tag.txt 新規（VOICE:/STYLE: 2行出力・音響特徴根拠のルール）と gui_setting/README 更新。prepare_manifest.py: --mode model_v5（v5 コア irodori_tts.codec.DACVAECodec。未指定は従来経路不変）、--voice-caption-column/--style-caption-column（セル値は  plaintext=単一caption / JSON配列=複数 / 空=caption無し、不正行は skip）。Gradio: Dataset作成タブのバージョン選択に v5（列連動・caption工程自動有効化・CSV限定チェック）、Prepare Manifest タブに model_v5 モード（標準列名または「voice列,style列」指定・列事前検証）、⚙️設定タブに tag プロンプトファイル。docs/training.md・docs/parameters.md・両 README の model_v5 記述を現状化。テスト: tests/test_dataset_v5.py・tests/test_gradio_v5_wiring.py（計38件・オフライン） | 新機能 | +0.06 |
 
 ## 予定（次の増分）
 
-（なし。v5対応 1/6〜6/6 は完了。予定は作業内容に応じて台帳で再調整する。ルールは上記の表に従う。）
+（なし。v5対応 1/6〜7/7 は完了。予定は作業内容に応じて台帳で再調整する。ルールは上記の表に従う。）
