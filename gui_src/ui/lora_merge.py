@@ -3,7 +3,13 @@ from __future__ import annotations
 
 import gradio as gr
 
-from gui_src.merge_tab import _merge_scan
+from gui_src.merge_tab import (
+    V5_METHOD_UNSPECIFIED,
+    _merge_scan,
+    adapter_indicates_v5,
+    build_partial_group_methods,
+    ckpt_indicates_v5,
+)
 from gui_src.paths import BASE_DIR, CHECKPOINTS_DIR
 from lora_merge import (
     peek_adapter_version,
@@ -21,6 +27,16 @@ def build_lora_merge_tab():
         initial_lm_adapters = scan_lora_adapters_for_merge()
         initial_lm_ckpts    = _merge_scan()
         default_lm_base     = get_default_base_path()
+        default_lm_base_sel = (
+            default_lm_base if default_lm_base in initial_lm_ckpts
+            else (initial_lm_ckpts[-1] if initial_lm_ckpts else "")
+        )
+        # v5 専用グループ欄の初期表示（選択値の版数を軽量先読み。フォーク拡張: Phase B）
+        ll_v5_visible = (
+            adapter_indicates_v5(initial_lm_adapters[0] if initial_lm_adapters else "")
+            or adapter_indicates_v5(initial_lm_adapters[1] if len(initial_lm_adapters) > 1 else "")
+        )
+        lm_v5_visible = ckpt_indicates_v5(default_lm_base_sel)
 
         with gr.Tabs():
 
@@ -111,6 +127,46 @@ def build_lora_merge_tab():
                             ll_pg_io_la  = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λA")
                             ll_pg_io_lb  = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λB")
 
+                    # v5 専用グループ（選択アダプタが v5 のときのみ表示。フォーク拡張: v5機能差対照 Phase B）。
+                    # 「（未指定 → 既定）」のままの群はエンジン既定（weighted_average α=0.5）で統合される。
+                    _ll_v5_mc = [V5_METHOD_UNSPECIFIED] + _ll_mc
+                    with gr.Group(visible=ll_v5_visible) as ll_pg_v5_group:
+                        gr.Markdown(
+                            "#### v5 専用グループ（v5 アダプタ選択時のみ表示）\n"
+                            "text_backbone / caption / style / prefix / duration — "
+                            "グループの意味は本体モデルと同じ（merge.py の v5 グループ表）。"
+                        )
+                        gr.Markdown("#### text_backbone グループ")
+                        with gr.Row():
+                            ll_pg_tb_m   = gr.Dropdown(choices=_ll_v5_mc, value=V5_METHOD_UNSPECIFIED, label="手法")
+                            ll_pg_tb_a   = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="α")
+                            ll_pg_tb_la  = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λA")
+                            ll_pg_tb_lb  = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λB")
+                        gr.Markdown("#### caption グループ")
+                        with gr.Row():
+                            ll_pg_cap_m  = gr.Dropdown(choices=_ll_v5_mc, value=V5_METHOD_UNSPECIFIED, label="手法")
+                            ll_pg_cap_a  = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="α")
+                            ll_pg_cap_la = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λA")
+                            ll_pg_cap_lb = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λB")
+                        gr.Markdown("#### style グループ")
+                        with gr.Row():
+                            ll_pg_sty_m  = gr.Dropdown(choices=_ll_v5_mc, value=V5_METHOD_UNSPECIFIED, label="手法")
+                            ll_pg_sty_a  = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="α")
+                            ll_pg_sty_la = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λA")
+                            ll_pg_sty_lb = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λB")
+                        gr.Markdown("#### prefix グループ")
+                        with gr.Row():
+                            ll_pg_pre_m  = gr.Dropdown(choices=_ll_v5_mc, value=V5_METHOD_UNSPECIFIED, label="手法")
+                            ll_pg_pre_a  = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="α")
+                            ll_pg_pre_la = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λA")
+                            ll_pg_pre_lb = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λB")
+                        gr.Markdown("#### duration グループ")
+                        with gr.Row():
+                            ll_pg_dur_m  = gr.Dropdown(choices=_ll_v5_mc, value=V5_METHOD_UNSPECIFIED, label="手法")
+                            ll_pg_dur_a  = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="α")
+                            ll_pg_dur_la = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λA")
+                            ll_pg_dur_lb = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λB")
+
                 with gr.Accordion("💾 出力設定", open=True):
                     ll_output_dir = gr.Textbox(
                         label="保存先フォルダ（空欄=lora/lora_merged_*/）",
@@ -134,11 +190,33 @@ def build_lora_merge_tab():
                 def _ll_method_change(m):
                     return gr.update(visible=(m == "task_arithmetic"))
 
-                ll_ref_a.click(_ll_rescan, outputs=[ll_adapter_a])
+                # v5 専用グループ欄の表示連動（アダプタの版数を軽量先読み。Phase B）
+                def _ll_partial_version_ui(a, b):
+                    return gr.update(visible=(
+                        adapter_indicates_v5(a) or adapter_indicates_v5(b)
+                    ))
+
                 ll_ref_b.click(_ll_rescan, outputs=[ll_adapter_b])
                 ll_ref_base.click(_ll_rescan, outputs=[ll_base_adapter])
                 ll_adapter_a.change(_ll_ver, inputs=[ll_adapter_a], outputs=[ll_ver_a])
                 ll_adapter_b.change(_ll_ver, inputs=[ll_adapter_b], outputs=[ll_ver_b])
+                ll_adapter_a.change(
+                    _ll_partial_version_ui,
+                    inputs=[ll_adapter_a, ll_adapter_b], outputs=[ll_pg_v5_group],
+                )
+                ll_adapter_b.change(
+                    _ll_partial_version_ui,
+                    inputs=[ll_adapter_a, ll_adapter_b], outputs=[ll_pg_v5_group],
+                )
+                # 再スキャンで選択値が変わった場合も表示を追随させる。
+                ll_ref_a.click(_ll_rescan, outputs=[ll_adapter_a]).then(
+                    _ll_partial_version_ui,
+                    inputs=[ll_adapter_a, ll_adapter_b], outputs=[ll_pg_v5_group],
+                )
+                ll_ref_b.click(_ll_rescan, outputs=[ll_adapter_b]).then(
+                    _ll_partial_version_ui,
+                    inputs=[ll_adapter_a, ll_adapter_b], outputs=[ll_pg_v5_group],
+                )
                 ll_method.change(_ll_method_change, inputs=[ll_method], outputs=[ll_ta_group])
 
                 def _run_ll_merge_ui(
@@ -150,6 +228,12 @@ def build_lora_merge_tab():
                     pg_diff_m, pg_diff_a, pg_diff_la, pg_diff_lb,
                     pg_io_m,   pg_io_a,   pg_io_la,   pg_io_lb,
                     output_dir,
+                    # v5 専用グループ（v5アダプタ選択時のみ有効。フォーク拡張: Phase B）
+                    pg_tb_m, pg_tb_a, pg_tb_la, pg_tb_lb,
+                    pg_cap_m, pg_cap_a, pg_cap_la, pg_cap_lb,
+                    pg_sty_m, pg_sty_a, pg_sty_la, pg_sty_lb,
+                    pg_pre_m, pg_pre_a, pg_pre_la, pg_pre_lb,
+                    pg_dur_m, pg_dur_a, pg_dur_la, pg_dur_lb,
                 ) -> str:
                     if str(adapter_a).strip() in ("", "（なし）"):
                         return "❌ アダプタAを選択してください。"
@@ -161,24 +245,30 @@ def build_lora_merge_tab():
                         return (float(a)/t, float(b)/t) if t > 0 else (0.5, 0.5)
 
                     gm = None
+                    version_note = ""
                     if use_partial:
-                        def _gc(m, al, la, lb):
-                            if m == "task_arithmetic":
-                                na, nb = _norm(la, lb)
-                                return {"method": m, "lambda_a": na, "lambda_b": nb}
-                            return {"method": m, "alpha": float(al)}
-                        gm = {
-                            "text":          _gc(pg_text_m, pg_text_a, pg_text_la, pg_text_lb),
-                            "speaker":       _gc(pg_spk_m,  pg_spk_a,  pg_spk_la,  pg_spk_lb),
-                            "diffusion_core":_gc(pg_diff_m, pg_diff_a, pg_diff_la, pg_diff_lb),
-                            "io":            _gc(pg_io_m,   pg_io_a,   pg_io_la,   pg_io_lb),
-                        }
+                        gm, version_note = build_partial_group_methods(
+                            {
+                                "text":          (pg_text_m, pg_text_a, pg_text_la, pg_text_lb),
+                                "speaker":       (pg_spk_m,  pg_spk_a,  pg_spk_la,  pg_spk_lb),
+                                "diffusion_core":(pg_diff_m, pg_diff_a, pg_diff_la, pg_diff_lb),
+                                "io":            (pg_io_m,   pg_io_a,   pg_io_la,   pg_io_lb),
+                            },
+                            {
+                                "text_backbone": (pg_tb_m,   pg_tb_a,   pg_tb_la,   pg_tb_lb),
+                                "caption":       (pg_cap_m,  pg_cap_a,  pg_cap_la,  pg_cap_lb),
+                                "style":         (pg_sty_m,  pg_sty_a,  pg_sty_la,  pg_sty_lb),
+                                "prefix":        (pg_pre_m,  pg_pre_a,  pg_pre_la,  pg_pre_lb),
+                                "duration":      (pg_dur_m,  pg_dur_a,  pg_dur_la,  pg_dur_lb),
+                            },
+                            adapter_indicates_v5(adapter_a) or adapter_indicates_v5(adapter_b),
+                        )
 
                     ba = str(base_adapter).strip()
                     ba = None if ba in ("", "（なし）") else ba
                     la_n, lb_n = _norm(lambda_a, lambda_b)
 
-                    _, msg = run_lora_lora_merge(
+                    ok, msg = run_lora_lora_merge(
                         adapter_dir_a=str(adapter_a).strip(),
                         adapter_dir_b=str(adapter_b).strip(),
                         method=str(method),
@@ -190,6 +280,10 @@ def build_lora_merge_tab():
                         group_methods=gm,
                         output_dir=str(output_dir).strip() or None,
                     )
+                    # グループ未指定の v5 専用キーはエンジン側で暗黙に既定統合されるため、
+                    # 実行ログには GUI 側で明示する（lora_merge.py 側の挙動は変えない）。
+                    if ok and version_note:
+                        msg = msg + "\n" + version_note
                     return msg
 
                 _ll_inputs = [
@@ -201,6 +295,12 @@ def build_lora_merge_tab():
                     ll_pg_diff_m, ll_pg_diff_a, ll_pg_diff_la, ll_pg_diff_lb,
                     ll_pg_io_m,   ll_pg_io_a,   ll_pg_io_la,   ll_pg_io_lb,
                     ll_output_dir,
+                    # v5 専用グループ（末尾追加。既存の並び順は変えない。Phase B）
+                    ll_pg_tb_m,  ll_pg_tb_a,  ll_pg_tb_la,  ll_pg_tb_lb,
+                    ll_pg_cap_m, ll_pg_cap_a, ll_pg_cap_la, ll_pg_cap_lb,
+                    ll_pg_sty_m, ll_pg_sty_a, ll_pg_sty_la, ll_pg_sty_lb,
+                    ll_pg_pre_m, ll_pg_pre_a, ll_pg_pre_la, ll_pg_pre_lb,
+                    ll_pg_dur_m, ll_pg_dur_a, ll_pg_dur_la, ll_pg_dur_lb,
                 ]
                 ll_run_btn.click(_run_ll_merge_ui, inputs=_ll_inputs, outputs=[ll_status])
 
@@ -251,6 +351,13 @@ def build_lora_merge_tab():
                             lm_pbake_a_spk   = gr.Checkbox(label="speaker",        value=True)
                             lm_pbake_a_diff  = gr.Checkbox(label="diffusion_core", value=True)
                             lm_pbake_a_io    = gr.Checkbox(label="io",             value=True)
+                        # v5 専用グループ（ベースモデルが v5 のときのみ表示。フォーク拡張: Phase B）
+                        with gr.Row(visible=lm_v5_visible) as lm_pbake_a_v5_row:
+                            lm_pbake_a_tb  = gr.Checkbox(label="text_backbone", value=True)
+                            lm_pbake_a_cap = gr.Checkbox(label="caption",       value=True)
+                            lm_pbake_a_sty = gr.Checkbox(label="style",         value=True)
+                            lm_pbake_a_pre = gr.Checkbox(label="prefix",        value=True)
+                            lm_pbake_a_dur = gr.Checkbox(label="duration",      value=True)
 
                 with gr.Accordion("🔀 焼き込み後マージ（オプション）", open=False):
                     lm_post_method = gr.Dropdown(
@@ -303,6 +410,13 @@ def build_lora_merge_tab():
                                 lm_pbake_b_spk  = gr.Checkbox(label="speaker",        value=True)
                                 lm_pbake_b_diff = gr.Checkbox(label="diffusion_core", value=True)
                                 lm_pbake_b_io   = gr.Checkbox(label="io",             value=True)
+                            # v5 専用グループ（ベースモデルが v5 のときのみ表示。フォーク拡張: Phase B）
+                            with gr.Row(visible=lm_v5_visible) as lm_pbake_b_v5_row:
+                                lm_pbake_b_tb  = gr.Checkbox(label="text_backbone", value=True)
+                                lm_pbake_b_cap = gr.Checkbox(label="caption",       value=True)
+                                lm_pbake_b_sty = gr.Checkbox(label="style",         value=True)
+                                lm_pbake_b_pre = gr.Checkbox(label="prefix",        value=True)
+                                lm_pbake_b_dur = gr.Checkbox(label="duration",      value=True)
 
                     with gr.Accordion("🧩 部分マージ（焼き込み後・グループ別）", open=False):
                         lm_use_partial = gr.Checkbox(label="部分マージを有効にする", value=False)
@@ -332,6 +446,46 @@ def build_lora_merge_tab():
                                 lm_pg_io_a   = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="α")
                                 lm_pg_io_la  = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λA")
                                 lm_pg_io_lb  = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λB")
+
+                        # v5 専用グループ（ベースモデルが v5 のときのみ表示。フォーク拡張: v5機能差対照 Phase B）。
+                        # 「（未指定 → 既定）」のままの群はエンジン既定（weighted_average α=0.5）で統合される。
+                        _lm_v5_mc = [V5_METHOD_UNSPECIFIED] + _lm_mc
+                        with gr.Group(visible=lm_v5_visible) as lm_pg_v5_group:
+                            gr.Markdown(
+                                "#### v5 専用グループ（v5 モデル選択時のみ表示）\n"
+                                "text_backbone / caption / style / prefix / duration — "
+                                "グループの意味は本体モデルと同じ（merge.py の v5 グループ表）。"
+                            )
+                            gr.Markdown("#### text_backbone グループ")
+                            with gr.Row():
+                                lm_pg_tb_m   = gr.Dropdown(choices=_lm_v5_mc, value=V5_METHOD_UNSPECIFIED, label="手法")
+                                lm_pg_tb_a   = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="α")
+                                lm_pg_tb_la  = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λA")
+                                lm_pg_tb_lb  = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λB")
+                            gr.Markdown("#### caption グループ")
+                            with gr.Row():
+                                lm_pg_cap_m  = gr.Dropdown(choices=_lm_v5_mc, value=V5_METHOD_UNSPECIFIED, label="手法")
+                                lm_pg_cap_a  = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="α")
+                                lm_pg_cap_la = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λA")
+                                lm_pg_cap_lb = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λB")
+                            gr.Markdown("#### style グループ")
+                            with gr.Row():
+                                lm_pg_sty_m  = gr.Dropdown(choices=_lm_v5_mc, value=V5_METHOD_UNSPECIFIED, label="手法")
+                                lm_pg_sty_a  = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="α")
+                                lm_pg_sty_la = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λA")
+                                lm_pg_sty_lb = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λB")
+                            gr.Markdown("#### prefix グループ")
+                            with gr.Row():
+                                lm_pg_pre_m  = gr.Dropdown(choices=_lm_v5_mc, value=V5_METHOD_UNSPECIFIED, label="手法")
+                                lm_pg_pre_a  = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="α")
+                                lm_pg_pre_la = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λA")
+                                lm_pg_pre_lb = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λB")
+                            gr.Markdown("#### duration グループ")
+                            with gr.Row():
+                                lm_pg_dur_m  = gr.Dropdown(choices=_lm_v5_mc, value=V5_METHOD_UNSPECIFIED, label="手法")
+                                lm_pg_dur_a  = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="α")
+                                lm_pg_dur_la = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λA")
+                                lm_pg_dur_lb = gr.Slider(minimum=0.0, maximum=1.0, value=0.5, step=0.01, label="λB")
 
                 with gr.Accordion("💾 出力設定", open=True):
                     with gr.Row():
@@ -369,7 +523,17 @@ def build_lora_merge_tab():
                     vis = m != "none"
                     return gr.update(visible=vis), gr.update(visible=vis)
 
-                lm_refresh_base.click(_lm_rescan_ckpts, outputs=[lm_base_model])
+                # v5 専用グループ欄の表示連動（ベースモデルの版数を軽量先読み。Phase B）。
+                # 部分焼き込み・焼き込み後マージのグループ表はベースモデルの
+                # model_config から選ばれるため、lm_base_model のみで判定する。
+                def _lm_version_group_ui(base):
+                    vis = ckpt_indicates_v5(base)
+                    return [
+                        gr.update(visible=vis),  # 部分焼き込みA
+                        gr.update(visible=vis),  # 部分焼き込みB
+                        gr.update(visible=vis),  # 焼き込み後部分マージ
+                    ]
+
                 lm_ref_a1.click(_lm_rescan_adapters, outputs=[lm_adapter_a1])
                 lm_ref_a2.click(_lm_rescan_adapters, outputs=[lm_adapter_a2])
                 lm_ref_b1.click(_lm_rescan_adapters, outputs=[lm_adapter_b1])
@@ -379,6 +543,14 @@ def build_lora_merge_tab():
                 lm_adapter_a2.change(_lm_ver, inputs=[lm_adapter_a2], outputs=[lm_ver_a2])
                 lm_adapter_b1.change(_lm_ver, inputs=[lm_adapter_b1], outputs=[lm_ver_b1])
                 lm_adapter_b2.change(_lm_ver, inputs=[lm_adapter_b2], outputs=[lm_ver_b2])
+                lm_base_model.change(
+                    _lm_version_group_ui, inputs=[lm_base_model],
+                    outputs=[lm_pbake_a_v5_row, lm_pbake_b_v5_row, lm_pg_v5_group],
+                )
+                lm_refresh_base.click(_lm_rescan_ckpts, outputs=[lm_base_model]).then(
+                    _lm_version_group_ui, inputs=[lm_base_model],
+                    outputs=[lm_pbake_a_v5_row, lm_pbake_b_v5_row, lm_pg_v5_group],
+                )
                 lm_post_method.change(
                     _lm_post_method_change, inputs=[lm_post_method],
                     outputs=[lm_post_group, lm_adp_b_group],
@@ -397,6 +569,14 @@ def build_lora_merge_tab():
                     pg_diff_m, pg_diff_a, pg_diff_la, pg_diff_lb,
                     pg_io_m,   pg_io_a,   pg_io_la,   pg_io_lb,
                     output_format, output_dir,
+                    # v5 専用グループ（ベースモデルが v5 のときのみ有効。フォーク拡張: v5機能差対照 Phase B）
+                    pbake_a_tb, pbake_a_cap, pbake_a_sty, pbake_a_pre, pbake_a_dur,
+                    pbake_b_tb, pbake_b_cap, pbake_b_sty, pbake_b_pre, pbake_b_dur,
+                    pg_tb_m, pg_tb_a, pg_tb_la, pg_tb_lb,
+                    pg_cap_m, pg_cap_a, pg_cap_la, pg_cap_lb,
+                    pg_sty_m, pg_sty_a, pg_sty_la, pg_sty_lb,
+                    pg_pre_m, pg_pre_a, pg_pre_la, pg_pre_lb,
+                    pg_dur_m, pg_dur_a, pg_dur_la, pg_dur_lb,
                 ) -> str:
                     def _norm(a, b):
                         t = float(a) + float(b)
@@ -414,34 +594,59 @@ def build_lora_merge_tab():
                         if str(ad).strip() not in ("", "（なし）"):
                             dirs_b.append(str(ad).strip()); scales_b.append(float(sc))
 
-                    gb_a = {
-                        "text": bool(pbake_a_text), "speaker": bool(pbake_a_spk),
-                        "diffusion_core": bool(pbake_a_diff), "io": bool(pbake_a_io),
-                    } if use_pbake_a else None
-                    gb_b = {
-                        "text": bool(pbake_b_text), "speaker": bool(pbake_b_spk),
-                        "diffusion_core": bool(pbake_b_diff), "io": bool(pbake_b_io),
-                    } if use_pbake_b else None
+                    # グループ表はベースモデルの model_config から選ばれる（lora_merge.py 側規則）。
+                    is_v5 = ckpt_indicates_v5(base_model)
+
+                    gb_a = None
+                    if use_pbake_a:
+                        gb_a = {
+                            "text": bool(pbake_a_text), "speaker": bool(pbake_a_spk),
+                            "diffusion_core": bool(pbake_a_diff), "io": bool(pbake_a_io),
+                        }
+                        if is_v5:
+                            gb_a.update({
+                                "text_backbone": bool(pbake_a_tb), "caption": bool(pbake_a_cap),
+                                "style": bool(pbake_a_sty), "prefix": bool(pbake_a_pre),
+                                "duration": bool(pbake_a_dur),
+                            })
+                    gb_b = None
+                    if use_pbake_b:
+                        gb_b = {
+                            "text": bool(pbake_b_text), "speaker": bool(pbake_b_spk),
+                            "diffusion_core": bool(pbake_b_diff), "io": bool(pbake_b_io),
+                        }
+                        if is_v5:
+                            gb_b.update({
+                                "text_backbone": bool(pbake_b_tb), "caption": bool(pbake_b_cap),
+                                "style": bool(pbake_b_sty), "prefix": bool(pbake_b_pre),
+                                "duration": bool(pbake_b_dur),
+                            })
 
                     gm = None
+                    version_note = ""
                     if use_partial:
-                        def _gc(m, al, la, lb):
-                            if m == "task_arithmetic":
-                                na, nb = _norm(la, lb)
-                                return {"method": m, "lambda_a": na, "lambda_b": nb}
-                            return {"method": m, "alpha": float(al)}
-                        gm = {
-                            "text":          _gc(pg_text_m, pg_text_a, pg_text_la, pg_text_lb),
-                            "speaker":       _gc(pg_spk_m,  pg_spk_a,  pg_spk_la,  pg_spk_lb),
-                            "diffusion_core":_gc(pg_diff_m, pg_diff_a, pg_diff_la, pg_diff_lb),
-                            "io":            _gc(pg_io_m,   pg_io_a,   pg_io_la,   pg_io_lb),
-                        }
+                        gm, version_note = build_partial_group_methods(
+                            {
+                                "text":          (pg_text_m, pg_text_a, pg_text_la, pg_text_lb),
+                                "speaker":       (pg_spk_m,  pg_spk_a,  pg_spk_la,  pg_spk_lb),
+                                "diffusion_core":(pg_diff_m, pg_diff_a, pg_diff_la, pg_diff_lb),
+                                "io":            (pg_io_m,   pg_io_a,   pg_io_la,   pg_io_lb),
+                            },
+                            {
+                                "text_backbone": (pg_tb_m,   pg_tb_a,   pg_tb_la,   pg_tb_lb),
+                                "caption":       (pg_cap_m,  pg_cap_a,  pg_cap_la,  pg_cap_lb),
+                                "style":         (pg_sty_m,  pg_sty_a,  pg_sty_la,  pg_sty_lb),
+                                "prefix":        (pg_pre_m,  pg_pre_a,  pg_pre_la,  pg_pre_lb),
+                                "duration":      (pg_dur_m,  pg_dur_a,  pg_dur_la,  pg_dur_lb),
+                            },
+                            is_v5,
+                        )
 
                     pb_str = str(post_base).strip()
                     pb = None if pb_str in ("", "（省略）") else pb_str
                     lam_a_n, lam_b_n = _norm(post_lam_a, post_lam_b)
 
-                    _, msg = run_lora_merge(
+                    ok, msg = run_lora_merge(
                         base_path=str(base_model),
                         adapter_dirs_a=dirs_a, adapter_scales_a=scales_a,
                         adapter_dirs_b=dirs_b or None,
@@ -456,6 +661,10 @@ def build_lora_merge_tab():
                         output_format="safetensors" if output_format == ".safetensors" else "pt",
                         output_dir=str(output_dir).strip() or None,
                     )
+                    # グループ未指定の v5 専用キーはエンジン側で暗黙に既定統合されるため、
+                    # 実行ログには GUI 側で明示する（lora_merge.py 側の挙動は変えない）。
+                    if ok and version_note:
+                        msg = msg + "\n" + version_note
                     return msg
 
                 _lm_inputs = [
@@ -471,5 +680,13 @@ def build_lora_merge_tab():
                     lm_pg_diff_m, lm_pg_diff_a, lm_pg_diff_la, lm_pg_diff_lb,
                     lm_pg_io_m,   lm_pg_io_a,   lm_pg_io_la,   lm_pg_io_lb,
                     lm_output_format, lm_output_dir,
+                    # v5 専用グループ（末尾追加。既存の並び順は変えない。Phase B）
+                    lm_pbake_a_tb, lm_pbake_a_cap, lm_pbake_a_sty, lm_pbake_a_pre, lm_pbake_a_dur,
+                    lm_pbake_b_tb, lm_pbake_b_cap, lm_pbake_b_sty, lm_pbake_b_pre, lm_pbake_b_dur,
+                    lm_pg_tb_m,  lm_pg_tb_a,  lm_pg_tb_la,  lm_pg_tb_lb,
+                    lm_pg_cap_m, lm_pg_cap_a, lm_pg_cap_la, lm_pg_cap_lb,
+                    lm_pg_sty_m, lm_pg_sty_a, lm_pg_sty_la, lm_pg_sty_lb,
+                    lm_pg_pre_m, lm_pg_pre_a, lm_pg_pre_la, lm_pg_pre_lb,
+                    lm_pg_dur_m, lm_pg_dur_a, lm_pg_dur_la, lm_pg_dur_lb,
                 ]
                 lm_run_btn.click(_run_lm_bake_ui, inputs=_lm_inputs, outputs=[lm_status])
