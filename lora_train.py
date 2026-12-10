@@ -67,7 +67,23 @@ from train import (
     validate_text_backbone_dim,
 )
 
+from irodori_tts.training import resource_logging
+
 WANDB_MODES = {"online", "offline", "disabled"}
+
+
+def _log_resource_snapshot(
+    model, device, label: str, *, include_params: bool = False
+) -> None:
+    """診断ログ（v2.60 の v5 全文参学習と同じ形式。v2.61 で --resource-logging 切替対応）。
+    start/final では params 行付きのスナップショット、ステップでは resources 行のみ。"""
+    if include_params:
+        total, trainable = resource_logging.param_counts(model)
+        print(
+            f"resources {label}: params total={resource_logging.fmt_millions(total)}"
+            f" trainable={resource_logging.fmt_millions(trainable)}"
+        )
+    print(resource_logging.resources_line(device, label))
 
 # LoRAデフォルト出力先（このスクリプトと同階層の lora/ フォルダ）
 _DEFAULT_LORA_DIR = Path(__file__).resolve().parent / "lora"
@@ -656,6 +672,8 @@ def _run_v5_lora_training(
     )
 
     print(f"学習開始: max_steps={train_cfg.max_steps} save_every={train_cfg.save_every}")
+    if args.resource_logging:
+        _log_resource_snapshot(model, device, "start", include_params=True)
 
     import time as _time
 
@@ -745,6 +763,8 @@ def _run_v5_lora_training(
                     if _metrics_log_file is not None:
                         _wmetrics = {"type": "train", "step": step, "loss": step_loss, "rf_loss": step_rf_loss, "lr": lr_val}
                         _metrics_log_file.write(json.dumps(_wmetrics) + "\n")
+                    if args.resource_logging:
+                        _log_resource_snapshot(model, device, f"step={step}")
 
                 if train_cfg.save_every > 0 and step % train_cfg.save_every == 0:
                     print(f"チェックポイント保存中 (step={step})...")
@@ -793,6 +813,8 @@ def _run_v5_lora_training(
         if args.save_full:
             _final_dirs.append("lora_checkpoint_final_full")
         print(f"学習完了 (step={step}): " + ", ".join(_final_dirs))
+        if args.resource_logging:
+            _log_resource_snapshot(model, device, "final", include_params=True)
 
         if wandb_run is not None:
             wandb_run.summary["train/final_step"] = step
@@ -938,6 +960,9 @@ def main() -> None:
     parser.add_argument("--ademamix-beta3", type=float, default=0.9999)
     parser.add_argument("--metrics-log-dir", default=None,
                         help="メトリクスログ(lora_metrics_log.jsonl)の出力先ディレクトリ (デフォルト: <output_dir>/logs)。")
+    # フォーク拡張 (v2.61): VRAM・実行時間などの診断ログの出力切替（GUI 対応）。
+    parser.add_argument("--resource-logging", action=argparse.BooleanOptionalAction, default=True,
+                        help="VRAM・実行時間などの診断ログを出力する（デフォルト: 有効）。")
 
     args = parser.parse_args()
 
@@ -1384,6 +1409,8 @@ def main() -> None:
     epoch = 0
 
     print(f"学習開始: max_steps={args.max_steps} save_every={args.save_every}")
+    if args.resource_logging:
+        _log_resource_snapshot(model, device, "start", include_params=True)
 
     import time as _time
 
@@ -1577,6 +1604,8 @@ def main() -> None:
                     if _metrics_log_file is not None:
                         _wmetrics = {"type": "train", "step": step, "loss": step_loss, "rf_loss": step_rf_loss, "lr": lr_val}
                         _metrics_log_file.write(json.dumps(_wmetrics) + "\n")
+                    if args.resource_logging:
+                        _log_resource_snapshot(model, device, f"step={step}")
 
                 if step % args.save_every == 0:
                     print(f"チェックポイント保存中 (step={step})...")
@@ -1636,6 +1665,8 @@ def main() -> None:
         if args.save_full:
             _final_dirs.append("lora_checkpoint_final_full")
         print(f"学習完了 (step={step}): " + ", ".join(_final_dirs))
+        if args.resource_logging:
+            _log_resource_snapshot(model, device, "final", include_params=True)
 
         if wandb_run is not None:
             wandb_run.summary["train/final_step"] = step

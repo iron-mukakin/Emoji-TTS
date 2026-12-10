@@ -94,7 +94,7 @@ LOGS_DIR         = BASE_DIR / "logs"
 OUTPUTS_DIR      = BASE_DIR / "outputs_gradio"
 LORA_DIR         = BASE_DIR / "lora"
 DEFAULT_HF_REPO  = "Aratako/Irodori-TTS-v4.1-Small"
-DEFAULT_CONFIG   = "train_v4_small.yaml"
+DEFAULT_CONFIG   = "train_v5_small.yaml"
 DEFAULT_PREPARE_CODEC_REPO = "Aratako/Semantic-DACVAE-Japanese-32dim"
 PREPARE_CODEC_REPO_CHOICES = [
     "Aratako/Semantic-DACVAE-Japanese-32dim",  # v2/v3/v4 (dim32)
@@ -102,6 +102,7 @@ PREPARE_CODEC_REPO_CHOICES = [
 ]
 # 追加学習・LoRA のデフォルトベースモデル探索順（新しい世代から）
 DEFAULT_BASE_MODEL_CANDIDATES = [
+    "Aratako_Irodori-TTS-v5-Small",
     "Aratako_Irodori-TTS-v4.1-Small",
     "Aratako_Irodori-TTS-v4-Small",
     "Aratako_Irodori-TTS-500M-v3",
@@ -388,6 +389,7 @@ def _lora_config_from_ui(
     model_version_choice="auto",
     modules_to_save="auto",
     grad_checkpoint=False, grad_ckpt_store_every=0,
+    resource_logging=True,
 ) -> dict:
     return {
         "lora": {
@@ -421,6 +423,7 @@ def _lora_config_from_ui(
             "seed": int(seed),
             "grad_checkpoint": bool(grad_checkpoint),
             "grad_ckpt_store_every": int(grad_ckpt_store_every),
+            "resource_logging": bool(resource_logging),
         }
     }
 
@@ -462,6 +465,7 @@ def _load_lora_preset(config_path: str):
             0,
             "auto", "auto",
             False, 0,
+            True,
         )
     cfg = _load_lora_config(config_path)
     def g(k, fb):
@@ -496,6 +500,7 @@ def _load_lora_preset(config_path: str):
         g("model_version", "auto"),
         g("modules_to_save", "auto"),
         g("grad_checkpoint", False), g("grad_ckpt_store_every", 0),
+        g("resource_logging", True),
     )
 
 
@@ -509,7 +514,7 @@ def _save_lora_preset(name: str, *cfg_args):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _default_base_checkpoint() -> str:
-    """追加学習・LoRA既定のベースモデルパス（存在する最新世代）。無ければ v4.1 想定パス。"""
+    """追加学習・LoRA既定のベースモデルパス（存在する最新世代）。無ければ先頭候補（v5-Small）想定パス。"""
     for name in DEFAULT_BASE_MODEL_CANDIDATES:
         candidate = CHECKPOINTS_DIR / name / "model.safetensors"
         if candidate.is_file():
@@ -1593,6 +1598,36 @@ def _save_yaml_config(config_path: str, data: dict) -> str:
     return f"保存しました: {p}"
 
 
+# ── v5専用オプション（v2.61 GUI拡張）─────────────────────────────────────────
+# 上流 TrainConfig (irodori_tts/config.py) にある v5 世代専用の train キー。
+# レガシー train.py の TrainConfig には存在しないため、UI 値は cfg の
+# "_v5_train" 節に分離し、世代判定が v5 のときだけ train 節へ合成する。
+_V5_OPTION_KEYS = (
+    "max_voice_len", "max_style_len",
+    "voice_probability_with_reference",
+    "voice_condition_dropout", "style_condition_dropout", "style_condition_dropout_tagged",
+    "length_bucket_enabled", "length_bucket_window_batches",
+    "dataloader_cuda_prefetch",
+)
+
+
+def _v5_option_defaults() -> dict:
+    """v5 TrainConfig のデータクラス既定値（GUI 初期値・プリセット読込のフォールバック）。"""
+    from dataclasses import MISSING, fields as _dc_fields
+
+    from irodori_tts.config import TrainConfig as _V5TrainConfig
+
+    defaults = {}
+    for f in _dc_fields(_V5TrainConfig):
+        if f.name not in _V5_OPTION_KEYS:
+            continue
+        if f.default is not MISSING:
+            defaults[f.name] = f.default
+        elif f.default_factory is not MISSING:
+            defaults[f.name] = f.default_factory()
+    return defaults
+
+
 def _config_from_ui(
     manifest, output_dir,
     batch_size, grad_accum, num_workers, persistent_workers, prefetch_factor,
@@ -1610,8 +1645,16 @@ def _config_from_ui(
     early_stopping, es_patience, es_min_delta,
     use_ema, ema_decay,
     seed,
+    # ── v5専用オプション (v2.61)。None は「指定しない」（プリセットYAMLの値を維持）意味。
+    #    値が入ったものだけ "_v5_train" 節に書き、v5 学習のときだけ train 節へ合成する。──
+    max_voice_len=None, max_style_len=None,
+    voice_probability_with_reference=None,
+    voice_condition_dropout=None, style_condition_dropout=None,
+    style_condition_dropout_tagged=None,
+    length_bucket_enabled=None, length_bucket_window_batches=None,
+    dataloader_cuda_prefetch=None,
 ) -> dict:
-    return {
+    cfg = {
         "model": {
             "text_heads": 8,
             "speaker_heads": 8,
@@ -1657,6 +1700,32 @@ def _config_from_ui(
         }
     }
 
+    # v5専用オプション (v2.61): 指定されたものだけ "_v5_train" 節へ分離する。
+    # レガシー側の train.py は unknown キーを含む train 節を嫌うため、このまま
+    # merge せず _start_train の v5 分岐でのみ train 節へ合成する。
+    v5_section = {}
+    if max_voice_len is not None:
+        v5_section["max_voice_len"] = int(max_voice_len)
+    if max_style_len is not None:
+        v5_section["max_style_len"] = int(max_style_len)
+    if voice_probability_with_reference is not None:
+        v5_section["voice_probability_with_reference"] = float(voice_probability_with_reference)
+    if voice_condition_dropout is not None:
+        v5_section["voice_condition_dropout"] = float(voice_condition_dropout)
+    if style_condition_dropout is not None:
+        v5_section["style_condition_dropout"] = float(style_condition_dropout)
+    if style_condition_dropout_tagged is not None:
+        v5_section["style_condition_dropout_tagged"] = float(style_condition_dropout_tagged)
+    if length_bucket_enabled is not None:
+        v5_section["length_bucket_enabled"] = bool(length_bucket_enabled)
+    if length_bucket_window_batches is not None:
+        v5_section["length_bucket_window_batches"] = int(length_bucket_window_batches)
+    if dataloader_cuda_prefetch is not None:
+        v5_section["dataloader_cuda_prefetch"] = bool(dataloader_cuda_prefetch)
+    if v5_section:
+        cfg["_v5_train"] = v5_section
+    return cfg
+
 
 def _read_v5_base_model_config(checkpoint_path: str) -> dict | None:
     """学習タブの base checkpoint（resume/初期化先）が v5 世代ならその model config を返す。
@@ -1684,6 +1753,31 @@ def _read_v5_base_model_config(checkpoint_path: str) -> dict | None:
     except Exception:
         return None
     return model_part
+
+
+def _lora_generation_mismatch(base_model, model_version_choice) -> str:
+    """LoRAタブ: 明示選択したモデル世代とベースモデルの実測世代の不一致文を返す。
+
+    auto 選択・一致時は空文字。v5 以外は checkpoint を開いても具体的な世代まで
+    区別できないため、v5 に関する不一致（v5選択+v5以外 / 旧世代選択+v5）のみ検出する。
+    """
+    try:
+        choice = model_version.normalize_version_choice(model_version_choice)
+    except ValueError:
+        return ""
+    if choice is None:
+        return ""
+    base = str(base_model or "").strip()
+    if not base or not Path(base).is_file():
+        return ""
+    is_v5 = _read_v5_base_model_config(base) is not None
+    if choice == "v5" and not is_v5:
+        return ("モデル世代の不一致: 選択は v5 ですが、ベースモデルは v5 と判定できません。"
+                "v5 のモデルをベースに指定するか、モデル世代を auto にしてください。")
+    if choice != "v5" and is_v5:
+        return ("モデル世代の不一致: ベースモデルは v5 です（選択は旧世代）。"
+                "モデル世代を v5 か auto にしてください。")
+    return ""
 
 
 def _read_v5_resume_train_state(checkpoint_path: str) -> dict | None:
@@ -1752,6 +1846,29 @@ def _detect_train_generation(config_path, base_checkpoint: str = "") -> str | No
     return file_gen
 
 
+def _train_generation_mismatch(model_version_choice, config_path, base_checkpoint: str = "") -> str:
+    """GUI の「モデル世代」明示選択と、YAML・ベースckptの実測世代の不一致文を返す。
+
+    "auto"（自動判定）では常に空文字。不一致時は学習を開始しないためのエラー文言。
+    """
+    choice = str(model_version_choice or "auto").strip().lower()
+    if not choice or choice == "auto":
+        return ""
+    detected = _detect_train_generation(config_path, base_checkpoint)
+    if choice == "v5" and detected != "v5":
+        return (
+            "モデル世代の不一致: 選択は v5 ですが、設定ファイル・ベースモデルから v5 と判定できません。"
+            "v5 のプリセット（train_v5_*.yaml）を選ぶか、ベースモデルに v5 の"
+            "model.safetensors を指定するか、世代を auto / レガシーにしてください。"
+        )
+    if choice != "v5" and detected == "v5":
+        return (
+            "モデル世代の不一致: 選択はレガシー（v1〜v4）ですが、設定ファイル・ベースモデルは v5 です。"
+            "世代を v5 か auto にしてください。"
+        )
+    return ""
+
+
 def _build_train_command(
     manifest, output_dir, config_path,
     use_early_stopping, es_patience, es_min_delta,
@@ -1761,6 +1878,9 @@ def _build_train_command(
     num_gpus,
     attention_backend="sdpa",
     base_checkpoint="",
+    # ── フォーク拡張 (v2.61): v5 のローカルメトリクスログ・診断ログの切替 ──
+    metrics_log_enabled=True,
+    resource_logging=True,
 ) -> list[str]:
     if int(num_gpus) > 1:
         cmd = [sys.executable, "-m", "torch.distributed.run",
@@ -1780,6 +1900,14 @@ def _build_train_command(
     ]
     if not is_v5:
         cmd += ["--metrics-log-dir", str(LOGS_DIR)]
+    else:
+        # v5 のローカルメトリクスログ（フォーク拡張: --metrics-log / --metrics-log-dir。
+        # レガシーと同じ logs/metrics_log.jsonl 形式で GUI グラフに反映）と、
+        # 診断ログ（VRAM・実行時間）の切替 (--resource-logging/--no-resource-logging)。
+        if metrics_log_enabled:
+            cmd += ["--metrics-log", "--metrics-log-dir", str(LOGS_DIR)]
+        if not resource_logging:
+            cmd += ["--no-resource-logging"]
     if use_early_stopping and not is_v5:
         cmd += ["--early-stopping",
                 "--early-stopping-patience", str(es_patience),
@@ -1795,6 +1923,13 @@ def _build_train_command(
             cmd += ["--init-checkpoint", resume_checkpoint_path]
         else:
             cmd += ["--resume", resume_checkpoint_path]
+    elif resume_enabled and is_v5:
+        # v5 でパス空欄・resume有効のとき、レガシー（train.py既定: 新世代順に自動参照）と
+        # 同じ「自動参照」を成立させる。ローカルに v5 と判定できる既定モデルがある場合のみ
+        # --init-checkpoint に補い、無ければ従来通りスクラッチ学習になる。
+        _auto_base = _default_base_checkpoint()
+        if _read_v5_base_model_config(_auto_base) is not None:
+            cmd += ["--init-checkpoint", _auto_base]
 
     if str(save_mode) in ("Fullのみ", "EMA + Full両方") and not is_v5:
         cmd += ["--save-full"]
@@ -1810,6 +1945,10 @@ def _start_train(
     use_early_stopping, es_patience, es_min_delta,
     use_ema, ema_decay, resume_enabled, resume_checkpoint, save_mode, num_gpus,
     attention_backend="sdpa",
+    # ── フォーク拡張 (v2.61): モデル世代の明示選択・v5 メトリクス/診断ログ ──
+    model_version_choice="auto",
+    metrics_log_enabled=True,
+    resource_logging=True,
     *ui_cfg_args,
 ) -> tuple[str, str]:
     global _TRAIN_LOG_PATH, _TRAIN_PROC, _TRAIN_ETA_INFO
@@ -1817,6 +1956,15 @@ def _start_train(
     with _TRAIN_LOG_LOCK:
         if _TRAIN_PROC is not None and _TRAIN_PROC.poll() is None:
             return "学習が既に実行中です。停止してから再実行してください。", ""
+
+    # 「モデル世代」プルダウンで明示選択された世代と、設定YAML・ベースckptの実測世代が
+    # 食い違う場合は開始しない（auto 選択時は従来通り自動判定のみ）。
+    _gen_error = _train_generation_mismatch(
+        model_version_choice, config_path,
+        str(resume_checkpoint).strip() if resume_enabled else "",
+    )
+    if _gen_error:
+        return _gen_error, ""
 
     cfg_data = _config_from_ui(*ui_cfg_args)
     tmp_config = CONFIGS_DIR / "_train_tmp.yaml"
@@ -1833,11 +1981,17 @@ def _start_train(
     # train.py の世代判定が「未判定」になる。v5 は model/sampling セクションを
     # 設定ファイルのまま保ち、train セクションだけ v5 TrainConfig のキーに限定して
     # UI 値で上書きする（v5 に無い max_latent_steps 等のキーは除外）。
+    # v5専用オプション (v2.61): _config_from_ui が分離した "_v5_train" 節は
+    # v5 学習のときだけ train 節へ合成する。プリセットYAMLにこの節が含まれて
+    # いても tmp config へは写さない（UI の値が正規源）。
+    v5_ui_train = cfg_data.pop("_v5_train", None) or {}
+    base_cfg.pop("_v5_train", None)
     if _detect_train_generation(config_path) == "v5":
         from dataclasses import fields as _dc_fields
         from irodori_tts.config import TrainConfig as _V5TrainConfig
         _v5_train_keys = {f.name for f in _dc_fields(_V5TrainConfig)}
-        ui_train = {k: v for k, v in cfg_data.get("train", {}).items() if k in _v5_train_keys}
+        ui_train = {k: v for k, v in {**cfg_data.get("train", {}), **v5_ui_train}.items()
+                    if k in _v5_train_keys}
         base_cfg["train"] = {**base_cfg.get("train", {}), **ui_train}
         is_v5_run = True
         # .pt の resume はモデル構成が checkpoint で決まる（上流は checkpoint の model を
@@ -1860,7 +2014,8 @@ def _start_train(
         from dataclasses import fields as _dc_fields
         from irodori_tts.config import TrainConfig as _V5TrainConfig
         _v5_train_keys = {f.name for f in _dc_fields(_V5TrainConfig)}
-        base_cfg["train"] = {k: v for k, v in cfg_data.get("train", {}).items() if k in _v5_train_keys}
+        base_cfg["train"] = {k: v for k, v in {**cfg_data.get("train", {}), **v5_ui_train}.items()
+                             if k in _v5_train_keys}
         is_v5_run = True
     else:
         is_v5_run = False
@@ -1898,6 +2053,8 @@ def _start_train(
         use_ema, ema_decay, resume_enabled, resume_checkpoint, save_mode, num_gpus,
         attention_backend,
         base_checkpoint=(str(resume_checkpoint).strip() if resume_enabled else ""),
+        metrics_log_enabled=metrics_log_enabled,
+        resource_logging=resource_logging,
     )
     cmd = " ".join(cmd_list)
 
@@ -1906,8 +2063,11 @@ def _start_train(
     log_path = LOGS_DIR / f"train_{stamp}.log"
 
     # ローカルメトリクスログを有効化している場合は開始時にJSONLを初期化
+    # （レガシー: wandb_enabled、v5: メトリクスログチェックボックス = metrics_log_enabled）
     _metrics_jsonl = LOGS_DIR / "metrics_log.jsonl"
-    if cfg_data.get("train", {}).get("wandb_enabled", False) and _metrics_jsonl.exists():
+    _metrics_on = bool(cfg_data.get("train", {}).get("wandb_enabled", False)) \
+        or (is_v5_run and bool(metrics_log_enabled))
+    if _metrics_on and _metrics_jsonl.exists():
         _metrics_jsonl.write_text("", encoding="utf-8")
 
     _TRAIN_ETA_INFO.clear()
@@ -2715,7 +2875,13 @@ def _build_lora_train_command(
     model_version_choice="auto",
     modules_to_save="auto",
     grad_checkpoint=False, grad_ckpt_store_every=0,
+    # ── フォーク拡張 (v2.61): 診断ログ（VRAM・実行時間）の出力切替 ──
+    resource_logging=True,
 ) -> list[str]:
+    _gen_error = _lora_generation_mismatch(base_model, model_version_choice)
+    if _gen_error:
+        raise ValueError(_gen_error)
+
     cmd = [sys.executable, str(BASE_DIR / "lora_train.py")]
     cmd += ["--base-model", str(base_model)]
     cmd += ["--manifest", str(manifest)]
@@ -2776,6 +2942,9 @@ def _build_lora_train_command(
     # ローカルメトリクスログ（常に LOGS_DIR へ出力）
     cmd += ["--metrics-log-dir", str(LOGS_DIR)]
 
+    # 診断ログ（VRAM・実行時間）の切替 (v2.61)
+    cmd += ["--resource-logging" if resource_logging else "--no-resource-logging"]
+
     if resume_enabled and str(resume_lora_path).strip():
         cmd += ["--resume-lora", str(resume_lora_path).strip()]
 
@@ -2789,7 +2958,11 @@ def _start_lora_train(*args) -> tuple[str, str]:
         if _LORA_TRAIN_PROC is not None and _LORA_TRAIN_PROC.poll() is None:
             return "LoRA学習が既に実行中です。停止してから再実行してください。", ""
 
-    cmd_list = _build_lora_train_command(*args)
+    try:
+        cmd_list = _build_lora_train_command(*args)
+    except ValueError as e:
+        # モデル世代の不一致など、開始前に弾くべき設定 (v2.61)
+        return f"開始出来ません: {e}", ""
     cmd_str = " ".join(cmd_list)
 
     # _build_lora_train_command のシグネチャ順 (0-indexed):
@@ -3666,6 +3839,9 @@ def build_ui() -> gr.Blocks:
 
     def _v(key, fallback=None):
         return default_cfg.get(key, fallback)
+
+    # v5専用オプションの既定値（v5 TrainConfig のデータクラス既定。フォールバック用）
+    v5_defaults = _v5_option_defaults()
 
     # 外観テーマJS・一時設定の仕組みはモジュールトップレベル (_THEME_JS ほか) で定義
 
@@ -5124,6 +5300,17 @@ def build_ui() -> gr.Blocks:
                             label="プリセット選択", choices=initial_configs,
                             value=default_config or None, scale=3,
                         )
+                        # 学習対象のモデル世代の明示選択 (v2.61)。auto の場合は従来通り自動判定のみ。
+                        train_model_version = gr.Dropdown(
+                            label="モデル世代（学習対象）",
+                            choices=[
+                                ("v5: v5 Small系（voice/style caption・推奨）", "v5"),
+                                ("v1〜v4: レガシー世代（旧学習パイプライン）", "legacy"),
+                                ("auto: 設定YAML・ベースモデルから自動判定", "auto"),
+                            ],
+                            value="v5", scale=3,
+                            info="プリセット・ベースモデルと世代が不一致の場合は学習開始時にエラーになります。",
+                        )
                         preset_refresh_btn = gr.Button("🔄 更新", scale=1)
                     with gr.Row():
                         preset_name_input = gr.Textbox(
@@ -5167,7 +5354,7 @@ def build_ui() -> gr.Blocks:
                         "**--resume オプション設定**\n\n"
                         "- **オフ（スクラッチ学習）**: モデルを最初からランダム初期化して学習します。\n"
                         "- **オン・パス未入力**: `checkpoints/` 配下の最新世代モデル"
-                        "（v4.1-Small → v4-Small → v3 の順で探索）が存在すれば"
+                        "（v5-Small → v4.1-Small → v4-Small の順で探索）が存在すれば"
                         "自動でロードして追加学習します（デフォルト動作）。\n"
                         "- **オン・パス入力**: 指定したファイルをベースに追加学習します。"
                         "`.safetensors` を指定するとstep=0から学習開始、`.pt` チェックポイントを指定すると"
@@ -5273,6 +5460,70 @@ def build_ui() -> gr.Blocks:
                         t_use_ema  = gr.Checkbox(label="EMA（指数移動平均）を有効化（推論品質向上）", value=False)
                         t_ema_decay= gr.Number(label="EMA減衰率（0に近いほど追従速度が速い）", value=0.9999)
                     t_seed = gr.Number(label="乱数シード（再現性のために固定推奨）", value=_v("seed", 0), precision=0)
+
+                with gr.Accordion("🎙️ v5専用オプション（voice/style caption・ログ）", open=False):
+                    gr.Markdown(
+                        "*v5 Small の学習のみに適用されます（レガシー学習では無視）。"
+                        "数値を空欄にするとプリセット（YAML）の値を使用します。*"
+                    )
+                    with gr.Row():
+                        t_max_voice_len = gr.Number(
+                            label="max_voice_len（voice caption token長）",
+                            value=_v("max_voice_len", v5_defaults.get("max_voice_len")), precision=0,
+                        )
+                        t_max_style_len = gr.Number(
+                            label="max_style_len（style caption token長）",
+                            value=_v("max_style_len", v5_defaults.get("max_style_len")), precision=0,
+                        )
+                    with gr.Row():
+                        t_voice_prob_ref = gr.Number(
+                            label="voice_probability_with_reference（参照音声付きサンプルの比率）",
+                            value=_v("voice_probability_with_reference",
+                                    v5_defaults.get("voice_probability_with_reference")),
+                        )
+                        t_voice_dropout = gr.Number(
+                            label="voice_condition_dropout",
+                            value=_v("voice_condition_dropout",
+                                    v5_defaults.get("voice_condition_dropout")),
+                        )
+                    with gr.Row():
+                        t_style_dropout = gr.Number(
+                            label="style_condition_dropout（tagなしcaption）",
+                            value=_v("style_condition_dropout",
+                                    v5_defaults.get("style_condition_dropout")),
+                        )
+                        t_style_dropout_tagged = gr.Number(
+                            label="style_condition_dropout_tagged（tag付きcaption）",
+                            value=_v("style_condition_dropout_tagged",
+                                    v5_defaults.get("style_condition_dropout_tagged")),
+                            info="空欄=style_condition_dropoutと同じ値",
+                        )
+                    with gr.Row():
+                        t_length_bucket = gr.Checkbox(
+                            label="長さバケット並べ替え（length_bucket_enabled・学習効率向上）",
+                            value=bool(_v("length_bucket_enabled",
+                                         v5_defaults.get("length_bucket_enabled", False))),
+                        )
+                        t_length_bucket_window = gr.Number(
+                            label="length_bucket_window_batches（バケット窓のバッチ数）",
+                            value=_v("length_bucket_window_batches",
+                                    v5_defaults.get("length_bucket_window_batches")), precision=0,
+                        )
+                        t_cuda_prefetch = gr.Checkbox(
+                            label="dataloader_cuda_prefetch（潜在特徴のGPU転送前倒し）",
+                            value=bool(_v("dataloader_cuda_prefetch",
+                                         v5_defaults.get("dataloader_cuda_prefetch", False))),
+                        )
+                    with gr.Row():
+                        t_metrics_log = gr.Checkbox(
+                            label="ローカルメトリクスログ（logs/metrics_log.jsonl・グラフ表示に使用）",
+                            value=True,
+                        )
+                        t_resource_logging = gr.Checkbox(
+                            label="診断ログ（VRAM・実行時間・パラメータ数）",
+                            value=True,
+                            info="学習ログにVRAM使用量・step時間を記録します。グラフには影響しません。",
+                        )
 
                 gr.Markdown("### 📋 実行コマンドプレビュー")
                 train_cmd_preview = gr.Textbox(label="コマンドライン（確認用）", interactive=False, lines=3)
@@ -5417,6 +5668,10 @@ def build_ui() -> gr.Blocks:
                     t_valid_ratio, t_valid_every,
                     t_early_stopping, t_es_patience, t_es_min_delta,
                     t_use_ema, t_ema_decay, t_seed,
+                    # v5専用オプション (v2.61)。_config_from_ui の末尾引数と同順。
+                    t_max_voice_len, t_max_style_len,
+                    t_voice_prob_ref, t_voice_dropout, t_style_dropout, t_style_dropout_tagged,
+                    t_length_bucket, t_length_bucket_window, t_cuda_prefetch,
                 ]
                 _train_exec_inputs = [
                     train_manifest, train_output_dir, preset_dropdown,
@@ -5425,31 +5680,51 @@ def build_ui() -> gr.Blocks:
                     resume_enabled, resume_checkpoint, save_mode,
                     num_gpus,
                     train_attention_backend,
+                    # 世代明示選択・メトリクスログ・診断ログ (v2.61)。_start_train の直後引数と同順。
+                    train_model_version, t_metrics_log, t_resource_logging,
                 ] + _train_cfg_inputs
 
                 def _update_train_cmd(manifest, output_dir, config_path,
                                       use_early_stopping, es_patience, es_min_delta,
                                       use_ema, ema_decay,
                                       resume_enabled, resume_checkpoint, save_mode,
-                                      num_gpus, attention_backend, *_rest):
+                                      num_gpus, attention_backend,
+                                      model_version_choice="auto",
+                                      metrics_log_enabled=True, resource_logging=True,
+                                      *_rest):
+                    _base_ckpt = str(resume_checkpoint).strip() if resume_enabled else ""
+                    _mismatch = _train_generation_mismatch(model_version_choice, config_path, _base_ckpt)
+                    if _mismatch:
+                        return f"(開始出来ません: {_mismatch})"
                     return _build_train_command(manifest, output_dir, config_path,
                                                use_early_stopping, es_patience, es_min_delta,
                                                use_ema, ema_decay,
                                                resume_enabled, resume_checkpoint, save_mode,
                                                num_gpus, attention_backend,
-                                               base_checkpoint=(str(resume_checkpoint).strip()
-                                                                if resume_enabled else ""))
+                                               base_checkpoint=_base_ckpt,
+                                               metrics_log_enabled=metrics_log_enabled,
+                                               resource_logging=resource_logging)
 
                 for comp in [train_manifest, train_output_dir, preset_dropdown,
                               t_early_stopping, t_es_patience, t_es_min_delta,
                               t_use_ema, t_ema_decay,
                               resume_enabled, resume_checkpoint, save_mode,
-                              num_gpus, train_attention_backend]:
+                              num_gpus, train_attention_backend,
+                              train_model_version, t_metrics_log, t_resource_logging]:
                     comp.change(_update_train_cmd, inputs=_train_exec_inputs, outputs=[train_cmd_preview])
 
                 def _load_preset(config_path: str):
-                    cfg = _load_yaml_config(config_path).get("train", {})
+                    cfg_all = _load_yaml_config(config_path)
+                    cfg = cfg_all.get("train", {}) if isinstance(cfg_all, dict) else {}
+                    # v5専用オプション: "_v5_train" 節 → train 節 → データクラス既定値の順
+                    v5sec = cfg_all.get("_v5_train", {}) if isinstance(cfg_all, dict) else {}
                     def g(k, fb): return cfg.get(k, fb)
+                    def g5(k):
+                        if isinstance(v5sec, dict) and k in v5sec:
+                            return v5sec[k]
+                        if k in cfg:
+                            return cfg[k]
+                        return v5_defaults.get(k)
                     return (
                         g("batch_size", 4), g("gradient_accumulation_steps", 2),
                         g("num_workers", 4), g("dataloader_persistent_workers", True),
@@ -5472,6 +5747,12 @@ def build_ui() -> gr.Blocks:
                         g("valid_ratio", 0.0), g("valid_every", 100),
                         False, 3, 0.01, False, 0.9999,
                         g("seed", 0),
+                        # v5専用オプション (v2.61)
+                        g5("max_voice_len"), g5("max_style_len"),
+                        g5("voice_probability_with_reference"), g5("voice_condition_dropout"),
+                        g5("style_condition_dropout"), g5("style_condition_dropout_tagged"),
+                        bool(g5("length_bucket_enabled")), g5("length_bucket_window_batches"),
+                        bool(g5("dataloader_cuda_prefetch")),
                     )
 
                 _preset_outputs = [
@@ -5489,6 +5770,10 @@ def build_ui() -> gr.Blocks:
                     t_valid_ratio, t_valid_every,
                     t_early_stopping, t_es_patience, t_es_min_delta,
                     t_use_ema, t_ema_decay, t_seed,
+                    # v5専用オプション (v2.61)。_load_preset の返り値と同順。
+                    t_max_voice_len, t_max_style_len,
+                    t_voice_prob_ref, t_voice_dropout, t_style_dropout, t_style_dropout_tagged,
+                    t_length_bucket, t_length_bucket_window, t_cuda_prefetch,
                 ]
 
                 preset_dropdown.change(_load_preset, inputs=[preset_dropdown], outputs=_preset_outputs)
@@ -5559,6 +5844,14 @@ def build_ui() -> gr.Blocks:
                         ),
                         allow_custom_value=True, scale=4,
                     )
+                    # モデル世代の明示選択 (v2.61)。LoRA既定値(target modules等)の選択も兼ねる。
+                    lora_model_version = gr.Dropdown(
+                        label="モデル世代（ベースモデル）",
+                        choices=list(model_version.VERSION_CHOICES),
+                        value="v5",
+                        info="auto=ベースモデルから自動判別。明示選択はベースモデルと一致必須（不一致時は開始時エラー）。",
+                        scale=2,
+                    )
                     lora_base_refresh_btn = gr.Button("🔄 更新", scale=1)
 
                 # ── マニフェスト ──
@@ -5596,6 +5889,12 @@ def build_ui() -> gr.Blocks:
                         value="sdpa",
                         info="sdpa=推奨 / flash2・sage=別途インストール必要",
                     )
+                    # 診断ログ（VRAM・実行時間）の出力切替 (v2.61)
+                    lora_resource_logging = gr.Checkbox(
+                        label="診断ログ（VRAM・実行時間）",
+                        value=True,
+                        info="学習ログにVRAM使用量・step時間を記録します。グラフには影響しません。",
+                    )
 
                 # ── LoRA設定 ──
                 with gr.Accordion("🔧 LoRA設定", open=True):
@@ -5603,13 +5902,6 @@ def build_ui() -> gr.Blocks:
                         lora_rank = gr.Slider(label="LoRAランク", minimum=1, maximum=128, value=16, step=1)
                         lora_alpha = gr.Number(label="lora_alpha", value=32.0)
                         lora_dropout = gr.Slider(label="lora_dropout", minimum=0.0, maximum=0.5, value=0.05, step=0.01)
-                    with gr.Row():
-                        lora_model_version = gr.Dropdown(
-                            label="モデルバージョン（LoRA既定値の選択）",
-                            choices=list(model_version.VERSION_CHOICES),
-                            value=model_version.VERSION_AUTO,
-                            info="auto=ベースチェックポイントから自動判別。v4系は拡散attention限定LoRA+duration_predictor全学習が既定。",
-                        )
                     lora_target_modules = gr.Textbox(
                         label="ターゲットモジュール（カンマ区切り / 正規表現）",
                         value="auto",
@@ -5779,6 +6071,7 @@ def build_ui() -> gr.Blocks:
                     lora_seed,
                     lora_model_version, lora_modules_to_save,
                     lora_grad_checkpoint, lora_grad_ckpt_store_every,
+                    lora_resource_logging,
                 ]
 
                 # プリセット読み込み・保存対象コンポーネント
@@ -5796,6 +6089,7 @@ def build_ui() -> gr.Blocks:
                     lora_seed,
                     lora_model_version, lora_modules_to_save,
                     lora_grad_checkpoint, lora_grad_ckpt_store_every,
+                    lora_resource_logging,
                 ]
 
                 def _update_lora_cmd(*args):
@@ -5809,7 +6103,7 @@ def build_ui() -> gr.Blocks:
                               lora_model_version, lora_modules_to_save,
                               lora_save_mode, lora_attention_backend,
                               lora_use_ema, lora_ema_decay, lora_max_steps,
-                              lora_grad_checkpoint]:
+                              lora_grad_checkpoint, lora_resource_logging]:
                     comp.change(_update_lora_cmd, inputs=_lora_exec_inputs, outputs=[lora_cmd_preview])
 
                 # プリセット読み込み・更新・保存

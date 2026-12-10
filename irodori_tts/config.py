@@ -236,6 +236,16 @@ class TrainConfig:
     wandb_entity: str | None = None
     wandb_run_name: str | None = None
     wandb_mode: str = "online"
+    # フォーク拡張 (v2.61): ローカルメトリクスログ (metrics_log.jsonl) の出力。上流の
+    # v5 パイプラインにはこの出力自体が無い。有効にすると loop.Trainer が、v1〜v4 の
+    # レガシー train.py（wandb_enabled 時にのみ出力）と同じスキーマのレコードを追記し、
+    # GUI のメトリクス表示が読み取る。
+    metrics_log_enabled: bool = False
+    # メトリクスログの出力先ディレクトリ。空文字なら <output_dir>/logs（レガシーと同じ）。
+    metrics_log_dir: str = ""
+    # フォーク拡張 (v2.60 で常時出力 → v2.61 でトグル化): VRAM・実行時間などの診断ログ
+    # (resource_logging) の出力切替。デフォルトは v2.60 と同じ true。
+    resource_logging: bool = True
     # DDP find_unused_parameters. Without it, DDP raises an error in the step after one in
     # which some trainable parameter took no part in the loss on some rank. With it, DDP
     # walks the autograd graph once more per step. On by default because that is the safe

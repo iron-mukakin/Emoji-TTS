@@ -132,7 +132,66 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Token limit of the text; longer texts are an error (nothing is truncated).",
     )
+    # フォーク拡張 (v2.61): v5 の caption 条件系オプションの CLI 露出（GUI 対応）。
+    # dest は TrainConfig フィールド名と一致させ、load_run_config の自動適用に乗せる。
+    parser.add_argument(
+        "--max-voice-len",
+        type=int,
+        default=None,
+        help="Token limit of voice captions.",
+    )
+    parser.add_argument(
+        "--max-style-len",
+        type=int,
+        default=None,
+        help="Token limit of style captions.",
+    )
+    parser.add_argument(
+        "--voice-probability-with-reference",
+        type=float,
+        default=None,
+        help="Probability of using voice captions when reference audio is provided.",
+    )
+    parser.add_argument(
+        "--voice-condition-dropout",
+        type=float,
+        default=None,
+        help="Probability of dropping voice caption conditioning during training.",
+    )
+    parser.add_argument(
+        "--style-condition-dropout",
+        type=float,
+        default=None,
+        help="Probability of dropping style caption conditioning during training.",
+    )
+    parser.add_argument(
+        "--style-condition-dropout-tagged",
+        type=float,
+        default=None,
+        help=(
+            "Style dropout for rows with scoped tags in the text. "
+            "Omit to use the same value as --style-condition-dropout."
+        ),
+    )
     parser.add_argument("--num-workers", type=int, default=None)
+    parser.add_argument(
+        "--dataloader-cuda-prefetch",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Prefetch batches to the GPU with a side stream.",
+    )
+    parser.add_argument(
+        "--length-bucket-enabled",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Group similar-length clips into the same batch.",
+    )
+    parser.add_argument(
+        "--length-bucket-window-batches",
+        type=int,
+        default=None,
+        help="Number of batches in the length-bucket shuffling window.",
+    )
     parser.add_argument("--lr", dest="learning_rate", type=float, default=None)
     parser.add_argument(
         "--pretrained-text-encoder-learning-rate",
@@ -291,6 +350,25 @@ def build_parser() -> argparse.ArgumentParser:
         choices=sorted(WANDB_MODES),
         default=None,
         help="Weights & Biases mode.",
+    )
+    # フォーク拡張 (v2.61): ローカルメトリクスログと診断ログの CLI 露出。
+    parser.add_argument(
+        "--metrics-log",
+        dest="metrics_log_enabled",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Append training/validation metrics to metrics_log.jsonl (read by the GUI).",
+    )
+    parser.add_argument(
+        "--metrics-log-dir",
+        default=None,
+        help="Directory for metrics_log.jsonl (default: <output_dir>/logs).",
+    )
+    parser.add_argument(
+        "--resource-logging",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Emit VRAM/timing diagnostics lines (fork extension, default on).",
     )
     parser.add_argument(
         "--lora",

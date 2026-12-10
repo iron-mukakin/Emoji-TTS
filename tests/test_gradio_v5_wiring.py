@@ -254,6 +254,13 @@ def _ui_cfg_values(manifest, output_dir, overrides=None):
         "valid_ratio": 0.0, "valid_every": 0,
         "early_stopping": False, "es_patience": 10, "es_min_delta": 0.0,
         "use_ema": False, "ema_decay": 0.999, "seed": 0,
+        # v5専用オプション (v2.61)。None = 未指定（YAML値を維持）。
+        "max_voice_len": None, "max_style_len": None,
+        "voice_probability_with_reference": None,
+        "voice_condition_dropout": None, "style_condition_dropout": None,
+        "style_condition_dropout_tagged": None,
+        "length_bucket_enabled": None, "length_bucket_window_batches": None,
+        "dataloader_cuda_prefetch": None,
     }
     if overrides:
         values.update(overrides)
@@ -322,12 +329,37 @@ class GradioTrainV5Tests(unittest.TestCase):
                 True, 10, 0.0,  # early stopping（v5では無視）
                 True, 0.999,   # EMA（v5では無視）
                 True, str(Path(tmp) / "resume.pt"), "EMA + Full両方", 1, "sdpa",
+                metrics_log_enabled=False,  # v5メトリクスログ Off (v2.61)
             )
         self.assertIn("--config", cmd)
         self.assertIn("--resume", cmd)  # resume/init-checkpoint は v5 でも従来どおり
-        for flag in ("--metrics-log-dir", "--early-stopping", "--ema-decay",
+        for flag in ("--metrics-log-dir", "--metrics-log", "--early-stopping", "--ema-decay",
                      "--save-full", "--attention-backend"):
             self.assertNotIn(flag, cmd)
+
+    def test_build_train_command_v5_metrics_and_resource_flags(self):
+        # v2.61: v5 のメトリクスログ On で --metrics-log / --metrics-log-dir、
+        # 診断ログ Off で --no-resource-logging を渡す。
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_v5_config(Path(tmp))
+            cmd_on = self.gradio_app._build_train_command(
+                "m.jsonl", "out", str(path),
+                False, 10, 0.0, False, 0.999,
+                False, "", "EMAのみ", 1, "sdpa",
+                metrics_log_enabled=True, resource_logging=False,
+            )
+            cmd_off = self.gradio_app._build_train_command(
+                "m.jsonl", "out", str(path),
+                False, 10, 0.0, False, 0.999,
+                False, "", "EMAのみ", 1, "sdpa",
+                metrics_log_enabled=False, resource_logging=True,
+            )
+        self.assertIn("--metrics-log", cmd_on)
+        self.assertIn("--metrics-log-dir", cmd_on)
+        self.assertIn("--no-resource-logging", cmd_on)
+        self.assertNotIn("--metrics-log", cmd_off)
+        self.assertNotIn("--metrics-log-dir", cmd_off)
+        self.assertNotIn("--no-resource-logging", cmd_off)
 
     def test_build_train_command_legacy_keeps_flags(self):
         cmd = self.gradio_app._build_train_command(
@@ -358,6 +390,7 @@ class GradioTrainV5Tests(unittest.TestCase):
                         "m.jsonl", str(tmp_path / "out"), str(config_path),
                         False, 10, 0.0, False, 0.999,
                         False, "", "EMAのみ", 1, "sdpa",
+                        "auto", True, True,
                         *ui_args,
                     )
                 written = yaml.safe_load((configs_dir / "_train_tmp.yaml").read_text(encoding="utf-8"))
@@ -373,8 +406,10 @@ class GradioTrainV5Tests(unittest.TestCase):
             for legacy_only in ("max_latent_steps", "timestep_stratified",
                                 "fixed_target_latent_steps", "fixed_target_full_mask"):
                 self.assertNotIn(legacy_only, written["train"])
-            # 起動コマンドも v5 形（レガシー専用フラグ無し）
-            self.assertNotIn("--metrics-log-dir", cmd_str)
+            # 起動コマンドも v5 形（レガシー専用フラグ無し）。v2.61 で v5 でも
+            # メトリクスログ既定 On なので --metrics-log* は出力される。
+            self.assertNotIn("--early-stopping", cmd_str)
+            self.assertIn("--metrics-log-dir", cmd_str)
 
     def test_start_train_legacy_sanitizes_fixed_target_zero(self):
         import yaml
@@ -393,6 +428,7 @@ class GradioTrainV5Tests(unittest.TestCase):
                         "m.jsonl", str(tmp_path / "out"), str(tmp_path / "absent.yaml"),
                         False, 10, 0.0, False, 0.999,
                         False, "", "EMAのみ", 1, "sdpa",
+                        "auto", True, True,
                         *ui_args,
                     )
                 written = yaml.safe_load((configs_dir / "_train_tmp.yaml").read_text(encoding="utf-8"))
@@ -437,7 +473,10 @@ class GradioTrainV5Tests(unittest.TestCase):
                 base_checkpoint=str(ckpt),
             )
         self.assertIn("--init-checkpoint", cmd)  # .safetensors は --resume ではない
-        for flag in ("--metrics-log-dir", "--early-stopping", "--ema-decay",
+        # v2.61: v5 でもメトリクスログ既定 On（診断ログは既定 Off=フラグ無し）
+        self.assertIn("--metrics-log", cmd)
+        self.assertNotIn("--no-resource-logging", cmd)
+        for flag in ("--early-stopping", "--ema-decay",
                      "--save-full", "--attention-backend"):
             self.assertNotIn(flag, cmd)
 
@@ -462,6 +501,7 @@ class GradioTrainV5Tests(unittest.TestCase):
                         "m.jsonl", str(tmp_path / "out"), str(legacy_cfg),
                         False, 10, 0.0, False, 0.999,
                         True, str(ckpt), "EMAのみ", 1, "sdpa",
+                        "auto", True, True,
                         *ui_args,
                     )
                 written = yaml.safe_load((configs_dir / "_train_tmp.yaml").read_text(encoding="utf-8"))
@@ -474,7 +514,9 @@ class GradioTrainV5Tests(unittest.TestCase):
             # レガシー config の train キーは使わず、v5 キーのみで UI 上書き
             self.assertNotIn("max_latent_steps", written["train"])
             self.assertEqual(written["train"]["batch_size"], 1)
-            self.assertNotIn("--metrics-log-dir", cmd_str)
+            # v2.61: v5 でもメトリクスログ既定 On（診断ログ既定 Off=フラグ無し）
+            self.assertIn("--metrics-log-dir", cmd_str)
+            self.assertNotIn("--no-resource-logging", cmd_str)
 
     _V5_SAMPLING_STATE = {
         "max_clip_frames": 1500, "max_prefix_frames": 1500, "min_frames": 25,
@@ -539,6 +581,7 @@ class GradioTrainV5Tests(unittest.TestCase):
                         "m.jsonl", str(tmp_path / "out"), str(v5_cfg),
                         False, 10, 0.0, False, 0.999,
                         True, str(ckpt), "EMAのみ", 1, "sdpa",
+                        "auto", True, True,
                         *ui_args,
                     )
                 written = yaml.safe_load((configs_dir / "_train_tmp.yaml").read_text(encoding="utf-8"))
@@ -580,6 +623,7 @@ class GradioTrainV5Tests(unittest.TestCase):
                         "m.jsonl", str(tmp_path / "out"), str(legacy_cfg),
                         False, 10, 0.0, False, 0.999,
                         True, str(ckpt), "EMAのみ", 1, "sdpa",
+                        "auto", True, True,
                         *ui_args,
                     )
                 written = yaml.safe_load((configs_dir / "_train_tmp.yaml").read_text(encoding="utf-8"))
@@ -615,6 +659,7 @@ class GradioTrainV5Tests(unittest.TestCase):
                     "m.jsonl", str(tmp_path / "out"), str(config_path),
                     False, 10, 0.0, False, 0.999,
                     resume_enabled, resume_checkpoint, "EMAのみ", 1, "sdpa",
+                    "auto", True, True,
                     *ui_args,
                 )
             return yaml.safe_load((configs_dir / "_train_tmp.yaml").read_text(encoding="utf-8"))
@@ -644,6 +689,137 @@ class GradioTrainV5Tests(unittest.TestCase):
             )
         self.assertTrue(written["train"]["wandb_enabled"])
         self.assertEqual(written["train"]["wandb_project"], "my-proj")
+
+    # ── v2.61: モデル世代の明示選択・v5専用オプション・診断ログ ─────────────
+
+    def test_train_generation_mismatch_validation(self):
+        ga = self.gradio_app
+        with tempfile.TemporaryDirectory() as tmp:
+            v5_cfg = self._write_v5_config(Path(tmp))
+            legacy_cfg = Path(tmp) / "legacy.yaml"
+            legacy_cfg.write_text("model:\n  text_heads: 8\n", encoding="utf-8")
+
+            # auto は従来通り検証しない
+            self.assertEqual(ga._train_generation_mismatch("auto", str(v5_cfg)), "")
+            self.assertEqual(ga._train_generation_mismatch("auto", str(legacy_cfg)), "")
+            # 一致はOK
+            self.assertEqual(ga._train_generation_mismatch("v5", str(v5_cfg)), "")
+            self.assertEqual(ga._train_generation_mismatch("legacy", str(legacy_cfg)), "")
+            # 不一致はエラー文言
+            self.assertIn("不一致", ga._train_generation_mismatch("v5", str(legacy_cfg)))
+            self.assertIn("不一致", ga._train_generation_mismatch("legacy", str(v5_cfg)))
+            # base checkpoint が v5 なら v5 選択は一致になる
+            ckpt = self._write_v5_base_safetensors(Path(tmp))
+            self.assertEqual(
+                ga._train_generation_mismatch("v5", str(legacy_cfg), str(ckpt)), "")
+            self.assertIn(
+                "不一致", ga._train_generation_mismatch("legacy", str(v5_cfg), str(ckpt)))
+
+    def test_start_train_rejects_explicit_version_mismatch(self):
+        ga = self.gradio_app
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            legacy_cfg = tmp_path / "legacy.yaml"
+            legacy_cfg.write_text("model:\n  text_heads: 8\n", encoding="utf-8")
+            configs_dir = tmp_path / "configs"
+            orig = (ga.CONFIGS_DIR, ga.LOGS_DIR)
+            ga.CONFIGS_DIR, ga.LOGS_DIR = configs_dir, tmp_path / "logs"
+            try:
+                launched = []
+                with unittest.mock.patch.object(
+                    ga.subprocess, "Popen",
+                    lambda *a, **k: launched.append(a) or _FakePopen(*a, **k),
+                ):
+                    status, _cmd = ga._start_train(
+                        "m.jsonl", str(tmp_path / "out"), str(legacy_cfg),
+                        False, 10, 0.0, False, 0.999,
+                        False, "", "EMAのみ", 1, "sdpa",
+                        "v5", True, True,
+                        *_ui_cfg_values("m.jsonl", str(tmp_path / "out")),
+                    )
+            finally:
+                ga.CONFIGS_DIR, ga.LOGS_DIR = orig
+        self.assertIn("不一致", status)
+        self.assertEqual(launched, [])
+
+    def test_v5_options_flow_into_tmp_config_only_for_v5(self):
+        ga = self.gradio_app
+        overrides = {
+            "max_voice_len": 128, "max_style_len": 96,
+            "voice_probability_with_reference": 0.5,
+            "voice_condition_dropout": 0.2, "style_condition_dropout": 0.3,
+            "style_condition_dropout_tagged": 0.4,
+            "length_bucket_enabled": True, "length_bucket_window_batches": 32,
+            "dataloader_cuda_prefetch": True,
+        }
+        # cfg 生成段階では "_v5_train" 節に分離される（train 節には混ぜない）
+        cfg = ga._config_from_ui(
+            "m.jsonl", "out", *_ui_cfg_values("m.jsonl", "out", overrides)[2:])
+        self.assertNotIn("max_voice_len", cfg["train"])
+        self.assertEqual(cfg["_v5_train"]["max_voice_len"], 128)
+        self.assertEqual(cfg["_v5_train"]["length_bucket_enabled"], True)
+
+        # v5 実行では tmp config の train 節へ合成される
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg_file = self._write_v5_cfg_file(tmp_path)
+            written = self._run_start_train(tmp_path, cfg_file, overrides=overrides)
+        self.assertEqual(written["train"]["max_voice_len"], 128)
+        self.assertEqual(written["train"]["style_condition_dropout_tagged"], 0.4)
+        self.assertEqual(written["train"]["length_bucket_window_batches"], 32)
+        self.assertTrue(written["train"]["dataloader_cuda_prefetch"])
+        self.assertNotIn("_v5_train", written)
+
+        # レガシー実行では v5 キーは書き込まれない
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            legacy_cfg = tmp_path / "legacy.yaml"
+            legacy_cfg.write_text("model:\n  text_heads: 8\n", encoding="utf-8")
+            written = self._run_start_train(tmp_path, legacy_cfg, overrides=overrides)
+        self.assertNotIn("max_voice_len", written["train"])
+        self.assertNotIn("_v5_train", written)
+
+    def test_lora_generation_mismatch(self):
+        ga = self.gradio_app
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = self._write_v5_base_safetensors(Path(tmp))
+            # auto は検証しない
+            self.assertEqual(ga._lora_generation_mismatch(str(ckpt), "auto"), "")
+            # 一致はOK
+            self.assertEqual(ga._lora_generation_mismatch(str(ckpt), "v5"), "")
+            # v5ckpt + 旧世代選択 → エラー
+            self.assertIn("不一致", ga._lora_generation_mismatch(str(ckpt), "v4"))
+            # v5 選択 + v5でないモデル（未存在パスは検証しないので実在ファイルで）
+            other = Path(tmp) / "plain.safetensors"
+            from safetensors.torch import save_file as _sf_save
+            import torch as _torch
+            _sf_save({"dummy": _torch.zeros(1)}, str(other))
+            self.assertIn("不一致", ga._lora_generation_mismatch(str(other), "v5"))
+            self.assertEqual(ga._lora_generation_mismatch("", "v5"), "")
+
+    def test_build_lora_train_command_resource_logging_flag(self):
+        ga = self.gradio_app
+        args = ("base.safetensors", "m.jsonl", "out", "run", 8, 16.0, 0.05, "auto",
+                "EMAのみ", "sdpa",
+                False, 3, 0.01, False, 0.999,
+                False, "", 2, 1, 1e-4, "adamw", "none", 0,
+                100, 50, 10, 0.0, 100, False, "", "", 0)
+        cmd_on = ga._build_lora_train_command(*args, "auto", "auto", False, 0, True)
+        cmd_off = ga._build_lora_train_command(*args, "auto", "auto", False, 0, False)
+        self.assertIn("--resource-logging", cmd_on)
+        self.assertNotIn("--no-resource-logging", cmd_on)
+        self.assertIn("--no-resource-logging", cmd_off)
+        # 世代不一致は ValueError（_start_lora_train がキャッチして文言化）
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = self._write_v5_base_safetensors(Path(tmp))
+            with self.assertRaises(ValueError):
+                ga._build_lora_train_command(
+                    str(ckpt), "m.jsonl", "out", "run",
+                    8, 16.0, 0.05, "auto", "EMAのみ", "sdpa",
+                    False, 3, 0.01, False, 0.999,
+                    False, "", 2, 1, 1e-4, "adamw", "none", 0,
+                    100, 50, 10, 0.0, 100, False, "", "", 0,
+                    "v4", "auto", False, 0, True)
 
 
 if __name__ == "__main__":

@@ -194,6 +194,9 @@ class Trainer:
         self._diag_fwd = 0.0
         self._diag_bwd = 0.0
         self._diag_opt = 0.0
+        # ローカルメトリクスログ (フォーク拡張、train_cfg.metrics_log_enabled)。train.py
+        # のレガシー形式と同じスキーマで追記し、GUI のメトリクス表示が読み取る。
+        self._metrics_log_file = None
 
     @property
     def _validation_enabled(self) -> bool:
@@ -211,39 +214,43 @@ class Trainer:
             self.scheduler.step()
         self.optimizer.zero_grad(set_to_none=True)
         self._log_resources("start")
+        self._open_metrics_log()
 
-        # A restored loader continues its epoch: the sampler already holds that epoch's
-        # order, and the batch count goes on from the stored position.
-        mid_epoch_resume = self._start.loader_state_restored
-        epoch_step_offset = self._start.epoch_step
-        next_sampler_epoch = self._start.epoch
-        while self.step < train_cfg.max_steps:
-            self.sampler_epoch = next_sampler_epoch
-            self.data.train_dataset.epoch = self.sampler_epoch
-            if self.data.train_sampler is not None and not mid_epoch_resume:
-                self.data.train_sampler.set_epoch(self.sampler_epoch)
-            self.epoch = next_sampler_epoch = self.sampler_epoch + 1
-            for raw_epoch_step, batch in enumerate(self.train_batches, start=1):
-                self.epoch_step = raw_epoch_step + epoch_step_offset
-                self._diag_before_batch()
-                if not self._micro_step(batch):
-                    continue
-                step_values = self._optimizer_step()
-                if self.step % train_cfg.log_every == 0:
-                    self._log_step(step_values)
-                if train_cfg.save_every > 0 and self.step % train_cfg.save_every == 0:
-                    self._save_periodic_checkpoint()
-                if self._validation_enabled and self.step % train_cfg.valid_every == 0:
-                    self._validate("valid step")
-                if self.step >= train_cfg.max_steps:
-                    break
-            mid_epoch_resume = False
-            epoch_step_offset = 0
+        try:
+            # A restored loader continues its epoch: the sampler already holds that epoch's
+            # order, and the batch count goes on from the stored position.
+            mid_epoch_resume = self._start.loader_state_restored
+            epoch_step_offset = self._start.epoch_step
+            next_sampler_epoch = self._start.epoch
+            while self.step < train_cfg.max_steps:
+                self.sampler_epoch = next_sampler_epoch
+                self.data.train_dataset.epoch = self.sampler_epoch
+                if self.data.train_sampler is not None and not mid_epoch_resume:
+                    self.data.train_sampler.set_epoch(self.sampler_epoch)
+                self.epoch = next_sampler_epoch = self.sampler_epoch + 1
+                for raw_epoch_step, batch in enumerate(self.train_batches, start=1):
+                    self.epoch_step = raw_epoch_step + epoch_step_offset
+                    self._diag_before_batch()
+                    if not self._micro_step(batch):
+                        continue
+                    step_values = self._optimizer_step()
+                    if self.step % train_cfg.log_every == 0:
+                        self._log_step(step_values)
+                    if train_cfg.save_every > 0 and self.step % train_cfg.save_every == 0:
+                        self._save_periodic_checkpoint()
+                    if self._validation_enabled and self.step % train_cfg.valid_every == 0:
+                        self._validate("valid step")
+                    if self.step >= train_cfg.max_steps:
+                        break
+                mid_epoch_resume = False
+                epoch_step_offset = 0
 
-        if self._validation_enabled and self.step % train_cfg.valid_every != 0:
-            self._validate("valid final step")
-        self._save_final_checkpoint()
-        self._log_resources("final")
+            if self._validation_enabled and self.step % train_cfg.valid_every != 0:
+                self._validate("valid final step")
+            self._save_final_checkpoint()
+            self._log_resources("final")
+        finally:
+            self._close_metrics_log()
 
     def _micro_step(self, batch: dict) -> bool:
         """Forward and backward of one micro-batch. Returns whether it completes the
@@ -347,6 +354,16 @@ class Trainer:
             return
         self.progress.write(train_log_line(report, ctx))
         self.progress.write("sampling=" + json.dumps(sampling_metrics))
+        record = {
+            "type": "train",
+            "step": self.step,
+            "loss": report.loss,
+            "rf_loss": report.rf_loss,
+            "lr": report.lr,
+        }
+        if ctx.predicts_duration:
+            record["duration_loss"] = report.duration_loss
+        self._write_metrics_record(record)
         self._write_resource_diagnostics()
         if self.wandb_run is not None:
             self.wandb_run.log(train_wandb_metrics(report, sampling_metrics, ctx), step=self.step)
@@ -369,6 +386,8 @@ class Trainer:
         shows whole-device VRAM versus this process's footprint; the timings line gives
         the loader wait per step and, for the step just logged, the split between
         forward, backward and the optimizer."""
+        if not self.train_cfg.resource_logging:
+            return
         self.progress.write(
             resource_logging.resources_line(self.step_ctx.device, f"step={self.step}")
         )
@@ -390,7 +409,7 @@ class Trainer:
         the run. ``device_used`` at ``start`` already includes everything else the
         machine holds on the GPU: on Windows a small ``device_free`` there predicts the
         system-memory fallback that makes every step slow."""
-        if not self.dist_ctx.is_main_process:
+        if not self.train_cfg.resource_logging or not self.dist_ctx.is_main_process:
             return
         total, trainable = resource_logging.param_counts(self.model)
         self.progress.write(
@@ -401,6 +420,29 @@ class Trainer:
             f" precision={self.train_cfg.precision}"
         )
         self.progress.write(resource_logging.resources_line(self.step_ctx.device, phase))
+
+    def _open_metrics_log(self) -> None:
+        """Open the local metrics log for appending (fork extension, main process only).
+        ``train_cfg.metrics_log_dir`` overrides the location; the default matches the
+        legacy train.py: ``<output_dir>/logs/metrics_log.jsonl``."""
+        if not (self.train_cfg.metrics_log_enabled and self.dist_ctx.is_main_process):
+            return
+        if self.train_cfg.metrics_log_dir:
+            log_dir = Path(self.train_cfg.metrics_log_dir)
+        else:
+            log_dir = self.output_dir / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        self._metrics_log_file = open(log_dir / "metrics_log.jsonl", "a", encoding="utf-8", buffering=1)
+
+    def _close_metrics_log(self) -> None:
+        if self._metrics_log_file is not None:
+            self._metrics_log_file.close()
+            self._metrics_log_file = None
+
+    def _write_metrics_record(self, record: dict) -> None:
+        """One JSONL record in the legacy metrics-log schema (the GUI reads that)."""
+        if self._metrics_log_file is not None:
+            self._metrics_log_file.write(json.dumps(record) + "\n")
 
     def _resume_state(self) -> tuple[dict, dict]:
         """Loader position and loop counters for a checkpoint. Collective with DDP: every
@@ -460,6 +502,15 @@ class Trainer:
         if not self.dist_ctx.is_main_process:
             return
         self.progress.write(validation_log_line(label, self.step, valid_metrics, ctx))
+        record = {
+            "type": "valid",
+            "step": self.step,
+            "loss": float(valid_metrics["loss"]),
+            "rf_loss": float(valid_metrics["rf_loss"]),
+        }
+        if ctx.predicts_duration:
+            record["duration_loss"] = float(valid_metrics["duration_loss"])
+        self._write_metrics_record(record)
         if self.wandb_run is not None:
             self.wandb_run.log(validation_wandb_metrics(valid_metrics, ctx), step=self.step)
         val_loss = float(valid_metrics["loss"])
