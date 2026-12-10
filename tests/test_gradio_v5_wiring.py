@@ -1084,5 +1084,66 @@ class InferenceCkptGatingTests(unittest.TestCase):
         self.assertIn("gr.update(interactive=enable)", gate)
 
 
+@unittest.skipUnless(_HAS_GRADIO, "gradio が未インストール")
+class LoraUiVersionGatingTests(unittest.TestCase):
+    """LoRA学習タブの世代専用欄表示を世代選択で切り替える配線 (v2.85、Phase D)。
+
+    build_lora_train_tab 内のネスト関数なので、ソースガードで不変量を固定する。
+    対象: Attention Backend の表示、オプティマイザ選択肢、ターゲットモジュールの
+    info 文。lora_train.py v5 経路の実際の契約（adamw/muon のみ、attention-backend 無視、
+    上流プリセット名解決）と UI を一致させる。
+    """
+
+    def setUp(self):
+        import inspect
+
+        from gui_src.ui import lora_train as ui_lora_train
+
+        self.source = inspect.getsource(ui_lora_train.build_lora_train_tab)
+
+    def test_v5_only_defaults_start_hidden(self):
+        # 既定の世代選択は v5 → Attention Backend は初期非表示。
+        at = self.source.index("lora_attention_backend = gr.Dropdown")
+        self.assertIn("visible=False", self.source[at:at + 600])
+        # オプティマイザの初期選択肢は v5 向け（lion/ademamix を含めない）。
+        at = self.source.index("lora_optimizer = gr.Dropdown")
+        head = self.source[at:at + 500]
+        self.assertIn('choices=["adamw", "muon"]', head)
+        for name in ("lion", "ademamix"):
+            self.assertNotIn(f'"{name}"', head.split("info=")[0], msg=name)
+        # ターゲットモジュールの初期 info は v5 向け（プリセット名説明）。
+        at = self.source.index("lora_target_modules = gr.Textbox")
+        self.assertIn("diffusion_attn", self.source[at:at + 600])
+
+    def test_toggle_wired_to_generation_dropdown(self):
+        # 世代ドロップダウンの change に接続。入力は世代選択のみ、出力は表示・
+        # 選択肢・info の更新のみ（実行時入力一覧 _lora_exec_inputs は変えない）。
+        self.assertRegex(
+            self.source,
+            r"lora_model_version\.change\(\s*_toggle_lora_version_ui,\s*"
+            r"inputs=\[lora_model_version\],\s*"
+            r"outputs=\[lora_attention_backend, lora_optimizer, lora_target_modules\],\s*\)",
+        )
+        toggle_src = self.source[self.source.index("def _toggle_lora_version_ui"):]
+        toggle_src = toggle_src[:toggle_src.index("lora_model_version.change")]
+        self.assertIn('_choice == "v5"', toggle_src)
+        self.assertIn("model_version.VERSION_AUTO", toggle_src)
+        # v5 側選択肢に lion 系を含めない（lora_train.py v5 が ValueError で拒否する為）。
+        v5_list = self.source[self.source.index('_LORA_V5_OPTIMIZERS = ['):]
+        v5_list = v5_list[:v5_list.index("]\n")]
+        self.assertIn('"adamw"', v5_list)
+        self.assertIn('"muon"', v5_list)
+        self.assertNotIn("lion", v5_list)
+        legacy_list = self.source[self.source.index('_LORA_LEGACY_OPTIMIZERS = ['):]
+        legacy_list = legacy_list[:legacy_list.index("]\n")]
+        self.assertIn("lion", legacy_list)
+        # 既存のコマンドプレビュー更新配線（世代選択を含む一覧）はそのまま残ること。
+        self.assertRegex(
+            self.source,
+            r"for comp in \[[^\]]*lora_model_version[^\]]*\]:\s*"
+            r"comp\.change\(_update_lora_cmd, inputs=_lora_exec_inputs",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

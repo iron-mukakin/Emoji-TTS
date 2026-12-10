@@ -112,7 +112,10 @@ def build_lora_train_tab():
                 label="Attention Backend",
                 choices=["sdpa", "flash2", "sage", "eager"],
                 value="sdpa",
-                info="sdpa=推奨 / flash2・sage=別途インストール必要",
+                # v5 スタックに attention backend の概念は無いため v5 選択時は非表示
+                # （v2.85。auto 時は表示に復帰）。選択値は v5 経路では無視される。
+                visible=False,
+                info="sdpa=推奨 / flash2・sage=別途インストール必要（v1〜v4 のみ）",
             )
             # 診断ログ（VRAM・実行時間）の出力切替 (v2.61)
             lora_resource_logging = gr.Checkbox(
@@ -130,13 +133,16 @@ def build_lora_train_tab():
             lora_target_modules = gr.Textbox(
                 label="ターゲットモジュール（カンマ区切り / 正規表現）",
                 value="auto",
-                info="auto=バージョン既定値 (v1〜v3: wq,wk,wv,wo / v4: 拡散attention限定regex)。"
-                     "カンマ区切り list や ^ 始まりの正規表現1本の直接指定も可能です。",
+                # 初期世代は v5（info は下記 _toggle_lora_version_ui で世代選択に連動）。
+                info="auto=v5既定 (diffusion_attn)。v5は上流プリセット名 (diffusion_attn/"
+                     "diffusion_attn_mlp/all_attn 等) も指定可。カンマ区切り list や ^ 始まりの"
+                     "正規表現1本の直接指定も可能です。",
             )
             lora_modules_to_save = gr.Textbox(
                 label="modules_to_save（指定モジュールはLoRAなしで全パラメータ学習）",
                 value="auto",
-                info="auto=バージョン既定値 (v4: duration_predictor / その他: none)。none=無効、カンマ区切り指定可。",
+                info="auto=ベースのDuration Predictor有無で自動 (有り: duration_predictor / 無し: none)。"
+                     "none=無効、カンマ区切り指定可。",
             )
 
         # ── Resume設定 ──
@@ -179,8 +185,12 @@ def build_lora_train_tab():
             with gr.Row():
                 lora_lr = gr.Number(label="学習率", value=1e-4)
                 lora_optimizer = gr.Dropdown(
-                    label="オプティマイザ", choices=["adamw", "muon", "lion", "ademamix"],
+                    # 選択肢は世代選択に連動 (v2.85)。v5 の LoRA 学習は上流 v5 学習の
+                    # オプティマイザ (adamw, muon) を使う（lora_train.py が他を ValueError で拒否）。
+                    # 初期世代は v5 のため v5 向け選択肢で開始する。
+                    label="オプティマイザ", choices=["adamw", "muon"],
                     value="adamw",
+                    info="v5ベースは adamw/muon のみ（他世代は lion/ademamix も選択可）",
                 )
                 lora_lr_scheduler = gr.Dropdown(
                     label="スケジューラ", choices=["none", "cosine", "wsd"], value="none",
@@ -322,6 +332,49 @@ def build_lora_train_tab():
                 return " ".join(_build_lora_train_command(*args))
             except Exception as e:
                 return f"(プレビュー生成エラー: {e})"
+
+        # 世代専用欄の表示をモデル世代選択に連動 (v2.85、v5機能差対照 Phase D)。
+        # 表示・選択肢・info の切替のみで、_lora_exec_inputs 等の入力一覧は変化しない。
+        # - v5: Attention Backend 非表示（v5 経路に概念なし）、オプティマイザは
+        #   adamw/muon（lora_train.py v5 が他を ValueError で拒否）、info はプリセット名説明
+        # - v1〜v4: Attention Backend 表示、選択肢全集、カンマ区切り/正規表現説明
+        # - auto: 世代未確定なので全集・両説明（学習タブの auto と同じ方針）
+        _LORA_LEGACY_OPTIMIZERS = ["adamw", "muon", "lion", "ademamix"]
+        _LORA_V5_OPTIMIZERS = ["adamw", "muon"]
+        _LORA_TARGET_INFO_V5 = (
+            "auto=v5既定 (diffusion_attn)。v5は上流プリセット名 (diffusion_attn/"
+            "diffusion_attn_mlp/all_attn 等) も指定可。カンマ区切り list や ^ 始まりの"
+            "正規表現1本の直接指定も可能です。"
+        )
+        _LORA_TARGET_INFO_LEGACY = (
+            "auto=バージョン既定値 (v1〜v3: wq,wk,wv,wo / v4: 拡散attention限定regex)。"
+            "カンマ区切り list や ^ 始まりの正規表現1本の直接指定も可能です。"
+        )
+        _LORA_TARGET_INFO_AUTO = (
+            "auto=バージョン既定値 (v1〜v3: wq,wk,wv,wo / v4: 拡散attention限定regex / "
+            "v5: diffusion_attn)。v5は上流プリセット名 (diffusion_attn 等) も指定可。"
+            "カンマ区切り list や ^ 始まりの正規表現1本の直接指定も可能です。"
+        )
+
+        def _toggle_lora_version_ui(model_version_choice):
+            _choice = str(model_version_choice or "").strip().lower()
+            show_v5 = _choice == "v5"
+            if show_v5:
+                target_info = _LORA_TARGET_INFO_V5
+            elif _choice == model_version.VERSION_AUTO:
+                target_info = _LORA_TARGET_INFO_AUTO
+            else:
+                target_info = _LORA_TARGET_INFO_LEGACY
+            return (gr.update(visible=not show_v5),
+                    gr.update(choices=_LORA_V5_OPTIMIZERS if show_v5
+                              else _LORA_LEGACY_OPTIMIZERS),
+                    gr.update(info=target_info))
+
+        lora_model_version.change(
+            _toggle_lora_version_ui,
+            inputs=[lora_model_version],
+            outputs=[lora_attention_backend, lora_optimizer, lora_target_modules],
+        )
 
         for comp in [lora_base_model, lora_manifest, lora_output_dir, lora_run_name,
                       lora_rank, lora_alpha, lora_dropout, lora_target_modules,
