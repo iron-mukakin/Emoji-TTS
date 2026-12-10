@@ -366,20 +366,28 @@ class GradioTrainV5Tests(unittest.TestCase):
             self.assertNotEqual(self.gradio_app._detect_train_generation(legacy), "v5")
             self.assertIsNone(self.gradio_app._detect_train_generation(Path(tmp) / "nope.yaml"))
 
-    def test_build_train_command_v5_omits_legacy_only_flags(self):
+    def test_build_train_command_v5_passes_es_ema_flags(self):
+        # v2.80: --early-stopping* / --ema-decay / --save-full は v5 CLI へも同名的に
+        # 移植されたため、v5 でも渡す。渡さないのは metrics-log 系（v5 は別の配線）と
+        # --attention-backend（v5 はモデル構成で決まる）のみ。
         with tempfile.TemporaryDirectory() as tmp:
             path = self._write_v5_config(Path(tmp))
             cmd = self.gradio_app._build_train_command(
                 "m.jsonl", "out", str(path),
-                True, 10, 0.0,  # early stopping（v5では無視）
-                True, 0.999,   # EMA（v5では無視）
-                True, str(Path(tmp) / "resume.pt"), "EMA + Full両方", 1, "sdpa",
+                True, 10, 0.0,  # early stopping（v5でも透過）
+                True, 0.999,   # EMA（v5でも透過）
+                True, str(Path(tmp) / "resume.pt"), "EMA + Full両方", 1, "flash2",
                 metrics_log_enabled=False,  # v5メトリクスログ Off (v2.61)
             )
         self.assertIn("--config", cmd)
         self.assertIn("--resume", cmd)  # resume/init-checkpoint は v5 でも従来どおり
-        for flag in ("--metrics-log-dir", "--metrics-log", "--early-stopping", "--ema-decay",
-                     "--save-full", "--attention-backend"):
+        self.assertIn("--early-stopping", cmd)
+        self.assertIn("--early-stopping-patience", cmd)
+        self.assertIn("10", cmd)
+        self.assertIn("--early-stopping-min-delta", cmd)
+        self.assertIn("--ema-decay", cmd)
+        self.assertIn("--save-full", cmd)
+        for flag in ("--metrics-log-dir", "--metrics-log", "--attention-backend"):
             self.assertNotIn(flag, cmd)
 
     def test_build_train_command_v5_metrics_and_resource_flags(self):
@@ -521,9 +529,10 @@ class GradioTrainV5Tests(unittest.TestCase):
         # v2.61: v5 でもメトリクスログ既定 On（診断ログは既定 Off=フラグ無し）
         self.assertIn("--metrics-log", cmd)
         self.assertNotIn("--no-resource-logging", cmd)
-        for flag in ("--early-stopping", "--ema-decay",
-                     "--save-full", "--attention-backend"):
-            self.assertNotIn(flag, cmd)
+        # v2.80: ES/EMA/save-full は v5 CLI へも透過。レガシー専用は attention-backend のみ。
+        for flag in ("--early-stopping", "--ema-decay", "--save-full"):
+            self.assertIn(flag, cmd)
+        self.assertNotIn("--attention-backend", cmd)
 
     def test_start_train_v5_from_base_checkpoint_overrides_legacy_config(self):
         import yaml
@@ -869,9 +878,12 @@ class GradioTrainV5Tests(unittest.TestCase):
 
 @unittest.skipUnless(_HAS_GRADIO, "gradio が未インストール")
 class GenerationLogUiToggleTests(unittest.TestCase):
-    """学習タブのメトリクスログ系ウィジェットを世代選択で切り替える配線 (v2.62)。
+    """学習タブの世代別ウィジェット表示を世代選択で切り替える配線 (v2.62, v2.80 拡張)。
 
     build_ui 内のネスト関数なので、ソースガードで不変量を固定する。
+    v2.80 以降の対象: メトリクスログ系アコーディオンに加え、レガシー専用欄
+    （Attention Backend・max_latent_steps・fixed_target 系）と v5 専用オプション欄の
+    表示、オプティマイザ選択肢の版数別切替。EMA・早期停止欄は両世代共通で常時表示。
     """
 
     def setUp(self):
@@ -901,20 +913,58 @@ class GenerationLogUiToggleTests(unittest.TestCase):
             self.assertGreater(at, v5_at, msg=f"{name} は v5 アコーディオン内")
             self.assertLess(at, next_section_at, msg=f"{name} は v5 アコーディオン内")
 
+    def test_legacy_only_fields_start_hidden_and_v5_options_start_visible(self):
+        # v2.80: v5 の TrainConfig に存在しない欄は初期（既定世代 v5）で非表示。
+        for name in ("t_max_latent_steps", "t_fixed_target_latent_steps"):
+            at = self.source.index(f"{name} ")
+            self.assertIn("visible=False", self.source[at:at + 400], msg=name)
+        at = self.source.index("t_fixed_target_full_mask= gr.Checkbox")
+        self.assertIn("visible=False", self.source[at:at + 300])
+        at = self.source.index("train_attention_backend = gr.Dropdown")
+        self.assertIn("visible=False", self.source[at:at + 600])
+        # v5 専用オプション欄はハンドル付きで初期表示。
+        self.assertRegex(
+            self.source,
+            r"visible=True\)\s*as t_v5_options_acc",
+        )
+        # オプティマイザの初期選択肢は v5 向け（lion/ademamix/sgd はレガシー専用）。
+        at = self.source.index("t_optimizer    = gr.Dropdown")
+        head = self.source[at:at + 400]
+        self.assertIn('choices=["muon", "adamw"]', head)
+        for name in ("lion", "ademamix", "sgd"):
+            self.assertNotIn(f'"{name}"', head.split("info=")[0], msg=name)
+        # EMA・早期停止欄は世代共通（v2.80 で v5 へ移植済み）→ 表示ゲートなし。
+        for name in ("t_early_stopping = gr.Checkbox", "t_use_ema  = gr.Checkbox"):
+            at = self.source.index(name)
+            self.assertNotIn("visible=", self.source[at:at + 300], msg=name)
+
     def test_toggle_is_wired_to_generation_dropdown_only_toggles_visibility(self):
         # 世代ドロップダウンの change に接続され、入力は世代選択のみ、
-        # 出力は 2 つのアコーディオンの表示更新のみ（入力一覧を変えない）。
+        # 出力は表示・選択肢の更新のみ（入力一覧を変えない。v2.80 で対象拡張）。
         self.assertRegex(
             self.source,
             r"train_model_version\.change\(\s*_toggle_generation_log_ui,\s*"
             r"inputs=\[train_model_version\],\s*"
-            r"outputs=\[t_legacy_metrics_acc, t_v5_metrics_acc\],",
+            r"outputs=\[t_legacy_metrics_acc, t_v5_metrics_acc,\s*"
+            r"train_attention_backend,\s*"
+            r"t_max_latent_steps, t_fixed_target_latent_steps, t_fixed_target_full_mask,\s*"
+            r"t_v5_options_acc,\s*"
+            r"t_optimizer\],",
         )
         # 切替条件: legacy→レガシーのみ、v5→v5 のみ、auto（未確定）→両方。
         toggle_src = self.source[self.source.index("def _toggle_generation_log_ui"):]
         toggle_src = toggle_src[:toggle_src.index("train_model_version.change")]
         self.assertIn('_choice in ("legacy", "auto")', toggle_src)
         self.assertIn('_choice in ("v5", "auto")', toggle_src)
+        # オプティマイザ選択肢の版数別切替（v5 側には lion 系を含めない）。
+        self.assertIn(
+            "choices=_LEGACY_OPTIMIZERS if show_legacy else _V5_OPTIMIZERS", toggle_src
+        )
+        v5_list = self.source[self.source.index('_V5_OPTIMIZERS = ['):]
+        v5_list = v5_list[:v5_list.index("]\n")]
+        self.assertIn('"adamw"', v5_list)
+        self.assertIn('"muon"', v5_list)
+        self.assertNotIn("lion", v5_list)
         # 従来の実行コマンド更新配線（世代選択を含む一覧）はそのまま残ること。
         self.assertRegex(
             self.source,

@@ -211,6 +211,27 @@ def _check_optimization(train_cfg: TrainConfig) -> None:
         )
 
 
+def _check_ema_and_early_stopping(train_cfg: TrainConfig) -> None:
+    """EMA・早期停止の追加検証（フォーク拡張 v2.80、レガシー train.py の CLI 検証に対応）。"""
+    if train_cfg.ema_decay is not None and not (0.0 < float(train_cfg.ema_decay) < 1.0):
+        raise ValueError(f"ema_decay must be in (0, 1), got {train_cfg.ema_decay}.")
+    if train_cfg.ema_decay is not None and train_config_uses_lora(train_cfg):
+        raise ValueError(
+            "ema_decay is not supported with LoRA training: the EMA tracks the full "
+            "trainable weights, not an adapter. Disable ema_decay or train the full model."
+        )
+    if train_cfg.early_stopping:
+        if train_cfg.valid_ratio <= 0 or train_cfg.valid_every <= 0:
+            raise ValueError(
+                "early_stopping requires validation: set valid_ratio > 0 and "
+                "valid_every > 0 (the legacy equivalent required --valid-ratio > 0)."
+            )
+        if train_cfg.early_stopping_patience <= 0:
+            raise ValueError(
+                f"early_stopping_patience must be > 0, got {train_cfg.early_stopping_patience}"
+            )
+
+
 def _check_conditioning(train_cfg: TrainConfig) -> None:
     if not (0.0 <= train_cfg.text_condition_dropout <= 1.0):
         raise ValueError(
@@ -421,6 +442,7 @@ def validate_run_config(run: RunConfig) -> list[str]:
     train_cfg = run.train_cfg
     _check_model(run.model_cfg)
     _check_optimization(train_cfg)
+    _check_ema_and_early_stopping(train_cfg)
     _check_conditioning(train_cfg)
     warnings = _check_data_and_schedule(train_cfg)
     _check_duration(run)

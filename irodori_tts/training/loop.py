@@ -130,6 +130,8 @@ class Trainer:
         start: ResumePosition,
         progress: TrainProgress,
         wandb_run=None,
+        ema_model=None,
+        early_stopper=None,
     ) -> None:
         self.model_cfg = model_cfg
         self.train_cfg = train_cfg
@@ -145,6 +147,12 @@ class Trainer:
         self.retention = retention
         self.progress = progress
         self.wandb_run = wandb_run
+        # フォーク拡張 (v2.80): EMA・早期停止（レガシー train.py からの移植）。既定 None は
+        # 従来動作。ema_model はメインプロセスのみが持つ（チェックポイント保存と同じ条件で
+        # 動くため追加通信は不要）。early_stopper は全 rank が同一設定で持つ: validation の
+        # loss は reduce 済みで全 rank 共通のため、追加通信なしに同じ判定に至る。
+        self.ema_model = ema_model
+        self.early_stopper = early_stopper
 
         device = dist_ctx.device
         self.step_ctx = StepContext(
@@ -203,7 +211,8 @@ class Trainer:
         return self.data.valid_loader is not None and self.train_cfg.valid_every > 0
 
     def train(self) -> None:
-        """Train until ``max_steps``, then validate once more if due and save the final
+        """Train until ``max_steps`` (or until the early stopping triggers, fork
+        extension v2.80), then validate once more if due and save the final
         checkpoint."""
         train_cfg = self.train_cfg
         self.model.train()
@@ -222,7 +231,12 @@ class Trainer:
             mid_epoch_resume = self._start.loader_state_restored
             epoch_step_offset = self._start.epoch_step
             next_sampler_epoch = self._start.epoch
-            while self.step < train_cfg.max_steps:
+            # フォーク拡張 (v2.80): 早期停止の発火フラグ。valid loss は全 rank 共通なので
+            # 各 rank が同一の判定に至り、ループ条件を揃えて同時に打ち切れる（追加通信なし）。
+            # 停止時の最終保存は通常の checkpoint_final.pt が兼ねる（レガシーの
+            # checkpoint_early_stop_*.pt に相当）。
+            early_stop = False
+            while self.step < train_cfg.max_steps and not early_stop:
                 self.sampler_epoch = next_sampler_epoch
                 self.data.train_dataset.epoch = self.sampler_epoch
                 if self.data.train_sampler is not None and not mid_epoch_resume:
@@ -234,13 +248,17 @@ class Trainer:
                     if not self._micro_step(batch):
                         continue
                     step_values = self._optimizer_step()
+                    if self.ema_model is not None:
+                        # 更新はメインプロセスのみ（self.ema_model を持つのはそこだけ）。
+                        # DDP ラッパーを避け生のモデルの named_parameters を使う。
+                        self.ema_model.update(self.raw_model)
                     if self.step % train_cfg.log_every == 0:
                         self._log_step(step_values)
                     if train_cfg.save_every > 0 and self.step % train_cfg.save_every == 0:
                         self._save_periodic_checkpoint()
                     if self._validation_enabled and self.step % train_cfg.valid_every == 0:
-                        self._validate("valid step")
-                    if self.step >= train_cfg.max_steps:
+                        early_stop = self._validate("valid step")
+                    if self.step >= train_cfg.max_steps or early_stop:
                         break
                 mid_epoch_resume = False
                 epoch_step_offset = 0
@@ -473,6 +491,8 @@ class Trainer:
             base_init=self.base_init,
             dataloader_state=dataloader_state,
             runtime_state=runtime_state,
+            ema_model=self.ema_model,
+            save_full=self.train_cfg.save_full,
         )
 
     def _save_periodic_checkpoint(self) -> None:
@@ -485,9 +505,11 @@ class Trainer:
             )
             self.retention.prune_periodic()
 
-    def _validate(self, label: str) -> None:
+    def _validate(self, label: str) -> bool:
         """Run the validation pass, report it under ``label`` and save a checkpoint if its
-        loss is among the best."""
+        loss is among the best. Returns whether the early stopping (フォーク拡張 v2.80)
+        asks the training loop to stop; every rank gets the same answer from the shared
+        validation loss, so no extra synchronization is needed."""
         ctx = self.step_ctx
         valid_metrics = run_validation(
             self.model,
@@ -499,8 +521,16 @@ class Trainer:
         runtime_state = None
         if self.retention.enabled:
             dataloader_state, runtime_state = self._resume_state()
+        val_loss = float(valid_metrics["loss"])
+        early_stop = False
+        if self.early_stopper is not None:
+            early_stop = self.early_stopper.step(val_loss, self.step)
+            if early_stop and self.dist_ctx.is_main_process:
+                self.progress.write(
+                    f"early stopping triggered at step={self.step}: {self.early_stopper.status()}"
+                )
         if not self.dist_ctx.is_main_process:
-            return
+            return early_stop
         self.progress.write(validation_log_line(label, self.step, valid_metrics, ctx))
         record = {
             "type": "valid",
@@ -513,7 +543,6 @@ class Trainer:
         self._write_metrics_record(record)
         if self.wandb_run is not None:
             self.wandb_run.log(validation_wandb_metrics(valid_metrics, ctx), step=self.step)
-        val_loss = float(valid_metrics["loss"])
         best_path = self.retention.save_if_best(
             val_loss=val_loss,
             step=self.step,
@@ -523,6 +552,7 @@ class Trainer:
             self.progress.write(
                 f"saved best val checkpoint: {best_path.name} (loss={val_loss:.6f})"
             )
+        return early_stop
 
     def _save_final_checkpoint(self) -> None:
         dataloader_state, runtime_state = self._resume_state()

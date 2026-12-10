@@ -477,6 +477,71 @@ class TrainingV5EndToEndTests(unittest.TestCase):
                 self.assertNotEqual(rejected.returncode, 0)
                 self.assertIn(name + " must be in [0, 1]", rejected.stderr)
             self.assertEqual(len(list((root / "retention").glob("checkpoint_000*.pt"))), 1)
+            # フォーク拡張 (v2.80): EMA・早期停止の v5 統合（CPU tiny）。min_delta を極大に
+            # して 2回目のバリデーションで必ず発火させる（1回目は必ず best 登録）。
+            # --save-full は受理されるだけで追加出力なし（v5 の .pt は常にフル状態）。
+            ema_es = run(
+                "train.py",
+                "--config",
+                str(root / "rf.yaml"),
+                "--device",
+                "cpu",
+                "--init-checkpoint",
+                str(root / "rf/checkpoint_final.pt"),
+                "--max-steps",
+                "10",
+                "--valid-ratio",
+                "0.5",
+                "--valid-every",
+                "1",
+                "--early-stopping",
+                "--early-stopping-patience",
+                "1",
+                "--early-stopping-min-delta",
+                "1000",
+                "--ema-decay",
+                "0.5",
+                "--save-full",
+                "--output-dir",
+                str(root / "ema_es"),
+            )
+            combined = ema_es.stdout + ema_es.stderr
+            self.assertIn("EMA enabled", combined)
+            self.assertIn("Early stopping enabled", combined)
+            self.assertIn("early stopping triggered", combined)
+            # 2 step で停止し、周期チェックポイントと最終チェックポイントに
+            # 推論用の *_ema.pt が添写される。リテンション既定 (checkpoint_best_n=0)
+            # では周期チェックポイントも sidecar も削除されない。
+            ema_final = root / "ema_es/checkpoint_final.pt"
+            self.assertTrue(ema_final.is_file())
+            self.assertTrue((root / "ema_es/checkpoint_final_ema.pt").is_file())
+            self.assertTrue((root / "ema_es/checkpoint_0000001_ema.pt").is_file())
+            self.assertTrue((root / "ema_es/checkpoint_0000002_ema.pt").is_file())
+            stopped = torch.load(ema_final, map_location="cpu", weights_only=False)
+            self.assertEqual(stopped["step"], 2)
+            self.assertEqual(stopped["ema"]["step_count"], 2)
+            # resume で EMA 状態が継続する（step_count が学習分だけ増える）。
+            resumed = run(
+                "train.py",
+                "--config",
+                str(root / "rf.yaml"),
+                "--device",
+                "cpu",
+                "--resume",
+                str(ema_final),
+                "--max-steps",
+                "4",
+                "--ema-decay",
+                "0.5",
+                "--output-dir",
+                str(root / "ema_es_resumed"),
+            )
+            self.assertNotIn("Early stopping enabled", resumed.stdout + resumed.stderr)
+            resumed_final = torch.load(
+                root / "ema_es_resumed/checkpoint_final.pt", map_location="cpu", weights_only=False
+            )
+            self.assertEqual(resumed_final["step"], 4)
+            self.assertEqual(resumed_final["ema"]["step_count"], 4)
             # フォーク拡張: この開発環境の torch（Windows ビルド、libuv 同梱なし）では
             # torchrun --standalone の C10d TCP store が確立できない（upstream CI の Linux は
             # libuv 対応で通る）。同等の起動として、torchrun と同じ環境変数（RANK 等）で

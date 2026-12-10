@@ -30,6 +30,8 @@ from irodori_tts.training.config_checks import (
 )
 from irodori_tts.training.data import build_training_data
 from irodori_tts.training.distributed import DistributedContext, setup_distributed
+from irodori_tts.training.early_stopping import EarlyStopping
+from irodori_tts.training.ema import EMAModel
 from irodori_tts.training.loop import Trainer
 from irodori_tts.training.model_setup import (
     ResumePosition,
@@ -152,6 +154,42 @@ def run_training(
     if training_model.teacher is not None:
         check_frozen_student_matches_teacher(training_model.raw_model, training_model.teacher)
 
+    # フォーク拡張 (v2.80): EMA・早期停止（レガシー train.py からの移植）。既定は無効。
+    # EMA はメインプロセスのみが持つ（チェックポイント保存と同じ rank で動き、追加通信は
+    # 不要）。--resume で前の実行の .pt に "ema" 状態があれば復元し、無いもの（レガシー
+    # 由来の checkpoint など）は復元済み重みから shadow を初期化して step_count=0 から
+    # 続ける。LoRA との併用は validate_run_config で拒否済み。
+    ema_model = None
+    if train_cfg.ema_decay is not None and is_main_process:
+        ema_model = EMAModel(training_model.raw_model, decay=train_cfg.ema_decay)
+        ema_state = run.resume.payload.get("ema") if run.resume is not None else None
+        if ema_state is not None:
+            ema_model.load_state_dict(ema_state)
+            # shadow は保存時の device で読み込まれるため、現在のパラメータの device へ
+            # 揃える（float32 のまま）。
+            params = dict(training_model.raw_model.named_parameters())
+            for name, tensor in list(ema_model.shadow.items()):
+                param = params.get(name)
+                if param is not None:
+                    ema_model.shadow[name] = tensor.to(param.device)
+        if is_main_process:
+            print(f"EMA enabled: decay={train_cfg.ema_decay} (inference copies saved as *_ema.pt)")
+    # 早期停止: 全 rank が同一設定で持つ。validation loss は reduce 済みで全 rank 共通の
+    # ため、同じ判定に至る（valid_ratio/valid_every の必須条件は validate_run_config が検証）。
+    early_stopper = (
+        EarlyStopping(
+            patience=train_cfg.early_stopping_patience,
+            min_delta=train_cfg.early_stopping_min_delta,
+        )
+        if train_cfg.early_stopping
+        else None
+    )
+    if is_main_process and early_stopper is not None:
+        print(
+            f"Early stopping enabled: patience={train_cfg.early_stopping_patience} "
+            f"min_delta={train_cfg.early_stopping_min_delta}"
+        )
+
     # 4. Training.
     progress = TrainProgress(
         max_steps=train_cfg.max_steps,
@@ -176,6 +214,8 @@ def run_training(
         start=start,
         progress=progress,
         wandb_run=wandb_run,
+        ema_model=ema_model,
+        early_stopper=early_stopper,
     ).train()
 
 

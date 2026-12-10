@@ -5,6 +5,11 @@ A run saves one of three forms, chosen by the config:
 - full training: one ``.pt`` file with model, optimizer and scheduler state;
 - LoRA: an adapter directory (PEFT files, config, trainer state);
 - Speaker Inversion: the learned embedding alone, as ``.speaker.safetensors``.
+
+With EMA enabled (``train.ema_decay``, fork extension v2.80) a non-LoRA run also
+writes an inference copy ``<name>_ema.pt`` next to each checkpoint, and keeps the
+EMA state under ``"ema"`` in the main ``.pt`` for ``--resume``. Retention deletes
+a sidecar together with the checkpoint it belongs to.
 """
 
 from __future__ import annotations
@@ -53,16 +58,28 @@ def save_checkpoint(
     base_init: dict | None = None,
     dataloader_state: dict | None = None,
     runtime_state: dict | None = None,
+    ema_model=None,
+    save_full: bool = False,
 ) -> None:
     """Write a checkpoint in the form the config asks for (see the module docstring).
 
     ``base_init`` records the base checkpoint of a LoRA run, ``dataloader_state`` and
     ``runtime_state`` the position in the data for ``--resume``. A Speaker Inversion
     checkpoint holds the embedding only and cannot be resumed.
+
+    ``ema_model`` (フォーク拡張 v2.80) adds the inference copy ``<stem>_ema.pt`` with
+    the bias-corrected EMA weights, and stores the EMA state under ``"ema"`` in the
+    main ``.pt`` so ``--resume`` continues the moving average. ``save_full`` is taken
+    from the legacy GUI contract; a v5 ``.pt`` is always the full resume state, so it
+    has no further effect.
     """
     path = Path(path)
     if train_cfg.speaker_inversion_enabled:
+        if ema_model is not None:
+            ema_model.apply_shadow(model)
         save_speaker_inversion_checkpoint(path, model=model)
+        if ema_model is not None:
+            ema_model.restore(model)
         return
 
     if train_config_uses_lora(train_cfg):
@@ -102,20 +119,34 @@ def save_checkpoint(
             text_encoder_config = dict(raw_config)
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
+    payload = {
+        "step": step,
+        "model": model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "scheduler": None if scheduler is None else scheduler.state_dict(),
+        "model_config": asdict(model_cfg),
+        "train_config": asdict(train_cfg),
+        "text_encoder_config": text_encoder_config,
+        DATALOADER_STATE_KEY: dataloader_state,
+        RUNTIME_STATE_KEY: runtime_state,
+    }
+    if ema_model is not None:
+        payload["ema"] = ema_model.state_dict()
+    torch.save(payload, path)
+
+    if ema_model is not None:
+        # フォーク拡張 (v2.80): 推論用の EMA 版を <stem>_ema.pt に添写する。
+        # 本体の .pt は resume 可能な生の重みのまま（レガシーのように置き換えない）。
+        ema_model.apply_shadow(model)
+        ema_payload = {
             "step": step,
             "model": model.state_dict(),
-            "optimizer": optimizer.state_dict(),
-            "scheduler": None if scheduler is None else scheduler.state_dict(),
             "model_config": asdict(model_cfg),
-            "train_config": asdict(train_cfg),
-            "text_encoder_config": text_encoder_config,
-            DATALOADER_STATE_KEY: dataloader_state,
-            RUNTIME_STATE_KEY: runtime_state,
-        },
-        path,
-    )
+        }
+        if text_encoder_config is not None:
+            ema_payload["text_encoder_config"] = text_encoder_config
+        torch.save(ema_payload, _ema_sibling(path))
+        ema_model.restore(model)
 
 
 def runtime_state_for_checkpoint(
@@ -149,6 +180,18 @@ def _safe_unlink(path: Path) -> None:
         return
 
 
+def _ema_sibling(path: Path) -> Path:
+    """推論用 EMA 版のパス (``checkpoint_X.pt`` -> ``checkpoint_X_ema.pt``)。"""
+    return path.with_name(path.stem + "_ema.pt")
+
+
+def _safe_unlink_with_ema(path: Path) -> None:
+    """Delete a checkpoint and, for a ``.pt`` file, the EMA sidecar that belongs to it."""
+    _safe_unlink(path)
+    if path.suffix == ".pt":
+        _safe_unlink(_ema_sibling(path))
+
+
 def list_periodic_checkpoints(output_dir: Path) -> list[tuple[int, Path]]:
     """``(step, path)`` of the periodic checkpoints in ``output_dir``, newest first."""
     checkpoints: list[tuple[int, Path]] = []
@@ -167,7 +210,7 @@ def enforce_periodic_checkpoint_limit(output_dir: Path, keep_count: int) -> None
         return
     checkpoints = list_periodic_checkpoints(output_dir)
     for _, stale_path in checkpoints[keep_count:]:
-        _safe_unlink(stale_path)
+        _safe_unlink_with_ema(stale_path)
 
 
 def list_best_val_loss_checkpoints(output_dir: Path) -> list[tuple[float, int, Path]]:
@@ -195,7 +238,7 @@ def prune_best_val_loss_checkpoints(
     checkpoints = sorted(checkpoints, key=lambda item: (item[0], item[1]))
     while len(checkpoints) > keep_best_n:
         _, _, stale_path = checkpoints.pop()
-        _safe_unlink(stale_path)
+        _safe_unlink_with_ema(stale_path)
     return checkpoints
 
 
@@ -289,7 +332,7 @@ class CheckpointRetention:
         kept: list[tuple[float, int, Path]] = []
         for score, saved_step, path in checkpoints:
             if saved_step == step:
-                _safe_unlink(path)
+                _safe_unlink_with_ema(path)
                 continue
             kept.append((score, saved_step, path))
 

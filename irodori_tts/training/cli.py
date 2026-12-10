@@ -310,6 +310,38 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=("Run validation every N training steps. Set <=0 to disable validation."),
     )
+    # フォーク拡張 (v2.80): EMA・早期停止（レガシー train.py と同じフラグ名。学習タブが
+    # 両世代へ同一のコマンドを渡せるようにするため）。既定 None = 設定 YAML / 既定値に従う。
+    parser.add_argument(
+        "--ema-decay",
+        type=float,
+        default=None,
+        help=(
+            "Keep an exponential moving average of trainable weights with this decay "
+            "in (0, 1). Each checkpoint also writes an inference copy <name>_ema.pt. "
+            "Default: disabled."
+        ),
+    )
+    parser.add_argument(
+        "--save-full",
+        action="store_true",
+        default=None,
+        help=(
+            "Accepted for compatibility with the legacy training GUI. v5 checkpoints "
+            "always keep the full resume state, so this has no additional effect."
+        ),
+    )
+    parser.add_argument(
+        "--early-stopping",
+        action="store_true",
+        default=None,
+        help=(
+            "Stop training when validation loss stops improving "
+            "(requires --valid-ratio > 0 and --valid-every > 0)."
+        ),
+    )
+    parser.add_argument("--early-stopping-patience", type=int, default=None)
+    parser.add_argument("--early-stopping-min-delta", type=float, default=None)
     parser.add_argument(
         "--progress",
         action=argparse.BooleanOptionalAction,

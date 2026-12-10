@@ -333,8 +333,11 @@ def _build_train_command(
         cmd = [sys.executable, str(BASE_DIR / "train.py")]
 
     # v5 は train.py 経由で上流 v5 学習パイプライン（irodori_tts.training.cli）へ委譲される。
-    # 上流CLIは --metrics-log-dir / --early-stopping* / --ema-decay / --save-full /
-    # --attention-backend を持たないため、v5 ではこれらを渡さない（学習設定はYAML経由）。
+    # フォーク拡張 (v2.80): --early-stopping* / --ema-decay / --save-full は v5 CLI にも
+    # 同名的に移植済みなので、両世代へ同じフラグを渡す（早期停止は v5 では YAML の
+    # valid_ratio/valid_every > 0 が必須。未設定なら学習開始時にエラーになる）。
+    # --metrics-log-dir と --attention-backend はレガシー専用（v5 は metrics-log を上記で、
+    # attention backend はモデル構成で決まる）。
     is_v5 = _detect_train_generation(config_path, base_checkpoint) == "v5"
 
     cmd += [
@@ -352,11 +355,11 @@ def _build_train_command(
             cmd += ["--metrics-log", "--metrics-log-dir", str(LOGS_DIR)]
         if not resource_logging:
             cmd += ["--no-resource-logging"]
-    if use_early_stopping and not is_v5:
+    if use_early_stopping:
         cmd += ["--early-stopping",
                 "--early-stopping-patience", str(es_patience),
                 "--early-stopping-min-delta", str(es_min_delta)]
-    if use_ema and not is_v5:
+    if use_ema:
         cmd += ["--ema-decay", str(ema_decay)]
 
     if resume_enabled and str(resume_checkpoint).strip():
@@ -375,7 +378,8 @@ def _build_train_command(
         if _read_v5_base_model_config(_auto_base) is not None:
             cmd += ["--init-checkpoint", _auto_base]
 
-    if str(save_mode) in ("Fullのみ", "EMA + Full両方") and not is_v5:
+    if str(save_mode) in ("Fullのみ", "EMA + Full両方"):
+        # v5 では受理されるが実効動作への影響なし（v5 の .pt は常にフル状態）。
         cmd += ["--save-full"]
 
     if str(attention_backend) and str(attention_backend) != "sdpa" and not is_v5:

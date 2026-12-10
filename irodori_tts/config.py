@@ -153,6 +153,21 @@ class TrainConfig:
     log_every: int = 100
     save_every: int = 1000
     checkpoint_best_n: int = 0
+    # フォーク拡張 (v2.80): 学習のEMA・早期停止（レガシー train.py からの移植）。既定は
+    # 無効で、v5 の従来挙動をそのまま保つ。
+    # ema_decay を設定すると学習中の重みの指数移動平均を持ち、各チェックポイントに
+    # 推論用の <name>_ema.pt を添写する。本体の .pt は従来通り生の重みと resume 状態を
+    # 保ち、EMA状態は.resume用に "ema" キーで併記する。
+    ema_decay: float | None = None
+    # レガシー train.py では --save-full 時にのみ追加のフルコピーを書いたが、v5 の .pt は
+    # 常にフル状態（optimizer/scheduler 込み）のため、この設定は GUI 契約との互換受理で
+    # 実効動作への影響は無い。
+    save_full: bool = False
+    # valid loss の早期改善停止（レガシー EarlyStopping と同じ patience/min_delta 規則）。
+    # 有効化にはバリデーション（valid_ratio > 0 かつ valid_every > 0）が必要。
+    early_stopping: bool = False
+    early_stopping_patience: int = 3
+    early_stopping_min_delta: float = 0.01
     valid_ratio: float = 0.0
     valid_every: int = 0
     progress: bool = True

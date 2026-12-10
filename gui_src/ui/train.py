@@ -90,6 +90,9 @@ def build_train_tab():
                 choices=["sdpa", "flash2", "sage", "eager"],
                 value="sdpa",
                 info="sdpa=推奨 / flash2=FlashAttention2要インストール / sage=SageAttention要インストール",
+                # レガシー専用の欄 (v2.80)。v5 は attention backend をモデル構成で決めるため、
+                # 世代選択が v5 のときは非表示（既定の世代は v5 なので初期状態も非表示）。
+                visible=False,
             )
 
         with gr.Accordion("🔁 ベースモデル・追加学習設定", open=True):
@@ -143,7 +146,10 @@ def build_train_tab():
         with gr.Accordion("🔧 オプティマイザ設定", open=True):
             gr.Markdown("*Muon: 行列重み向けの高性能オプティマイザ。AdamW: 汎用的で安定。*")
             with gr.Row():
-                t_optimizer    = gr.Dropdown(label="オプティマイザ", choices=["muon", "adamw", "lion", "ademamix", "sgd"], value=_v("optimizer", "muon"))
+                # 選択肢は世代に連動 (v2.80): lion/ademamix/sgd はレガシー専用で、v5 の
+                # CLI・TrainConfig は adamw/muon のみ。初期世代は v5 なので v5 側で開始する。
+                t_optimizer    = gr.Dropdown(label="オプティマイザ", choices=["muon", "adamw"], value=_v("optimizer", "muon"),
+                                             info="v5: muon/adamw のみ。レガシー世代では lion/ademamix/sgd も選択できます。")
                 t_learning_rate= gr.Number(label="学習率", value=_v("learning_rate", 3e-4))
                 t_weight_decay = gr.Number(label="重み減衰（L2正則化）", value=_v("weight_decay", 0.01))
             with gr.Row():
@@ -164,9 +170,11 @@ def build_train_tab():
             with gr.Row():
                 t_max_steps             = gr.Number(label="最大学習ステップ数", value=_v("max_steps", 3000), precision=0)
                 t_max_text_len          = gr.Number(label="テキスト最大トークン長", value=_v("max_text_len", 256), precision=0)
-                t_max_latent_steps      = gr.Number(label="ラテント最大フレーム数", value=_v("max_latent_steps", 750), precision=0)
-                t_fixed_target_latent_steps = gr.Number(label="固定ターゲットラテント長", value=_v("fixed_target_latent_steps", 750), precision=0)
-                t_fixed_target_full_mask= gr.Checkbox(label="固定ターゲット全マスク", value=_v("fixed_target_full_mask", True))
+                # 下の3つはレガシー専用欄 (v2.80)。v5 の TrainConfig には存在せず、ラテント長は
+                # データと v5 専用設定で決まる。世代選択が v5 のときは非表示。
+                t_max_latent_steps      = gr.Number(label="ラテント最大フレーム数", value=_v("max_latent_steps", 750), precision=0, visible=False)
+                t_fixed_target_latent_steps = gr.Number(label="固定ターゲットラテント長", value=_v("fixed_target_latent_steps", 750), precision=0, visible=False)
+                t_fixed_target_full_mask= gr.Checkbox(label="固定ターゲット全マスク", value=_v("fixed_target_full_mask", True), visible=False)
 
         with gr.Accordion("🎲 Conditioningドロップアウト・タイムステップ", open=False):
             gr.Markdown("*ドロップアウト率を高めると過学習防止。小データセットでは0.1〜0.2推奨。*")
@@ -181,8 +189,8 @@ def build_train_tab():
                                          info="この間隔でloss/lrをログ出力→グラフに反映。ファイル保存とは無関係。")
                 t_save_every = gr.Number(label="チェックポイント保存間隔（ステップ数）", value=_v("save_every", 100), precision=0)
 
-        # ローカルメトリクスログ設定は世代ごとに別のセットを表示する (v2.62)。
-        # 「モデル世代（学習対象）」の選択でこの2つのアコーディオンの表示を切り替える。
+        # ローカルメトリクスログ設定は世代ごとに別のセットを表示する (v2.62。表示連動は
+        # 下記 _toggle_generation_log_ui で統合管理、v2.80 で他欄にも拡張)。
         # デフォルト選択が v5 なので、レガシー側は初期状態で非表示。
         # （表示切替でも _train_exec_inputs の入力順序・値は変わらない。）
         with gr.Accordion("📊 ローカルメトリクスログ設定（レガシー v1〜v4）", open=False,
@@ -218,7 +226,11 @@ def build_train_tab():
                 t_valid_every= gr.Number(label="バリデーション実行間隔（ステップ数）", value=_v("valid_every", 100), precision=0)
 
         with gr.Accordion("🔀 オプション機能", open=False):
-            gr.Markdown("*Early Stoppingはvalid_ratio > 0 のときのみ有効。EMAは推論品質向上に有効。*")
+            gr.Markdown(
+                "*Early Stopping・EMA は両世代で有効です（v5 への移植は v2.80）。"
+                "Early Stoppingはvalid_ratio > 0 とバリデーション間隔の設定が必須。"
+                "EMAは推論品質向上に有効で、v5 では各チェックポイントに `*_ema.pt`（推論用）が追加されます。*"
+            )
             with gr.Row():
                 t_early_stopping = gr.Checkbox(label="Early Stopping を有効化（valid lossが改善しなくなったら自動停止）", value=False)
                 t_es_patience    = gr.Number(label="Early Stopping: 悪化を許容する回数", value=3, precision=0)
@@ -228,7 +240,8 @@ def build_train_tab():
                 t_ema_decay= gr.Number(label="EMA減衰率（0に近いほど追従速度が速い）", value=0.9999)
             t_seed = gr.Number(label="乱数シード（再現性のために固定推奨）", value=_v("seed", 0), precision=0)
 
-        with gr.Accordion("🎙️ v5専用オプション（voice/style caption・データセット）", open=False):
+        with gr.Accordion("🎙️ v5専用オプション（voice/style caption・データセット）", open=False,
+                          visible=True) as t_v5_options_acc:
             gr.Markdown(
                 "*v5 Small の学習のみに適用されます（レガシー学習では無視）。"
                 "数値を空欄にするとプリセット（YAML）の値を使用します。*"
@@ -470,18 +483,38 @@ def build_train_tab():
                       train_model_version, t_metrics_log, t_resource_logging]:
             comp.change(_update_train_cmd, inputs=_train_exec_inputs, outputs=[train_cmd_preview])
 
-        # メトリクスログ系設定の表示を世代選択に連動 (v2.62)。
-        # auto は世代が未確定のため両方表示。表示切替のみで、
+        # 表示を世代選択に連動 (v2.62 でメトリクスログ欄、v2.80 で他欄にも拡張)。
+        # auto は世代が未確定のため両世代の欄を表示。表示切替のみで、
         # _train_exec_inputs 等の入力一覧・値の受け渡しは変化しない。
+        # 世代専用欄:
+        # - レガシー専用: メトリクスログ欄、Attention Backend、max_latent_steps・
+        #   fixed_target 系、optimizer の lion/ademamix/sgd 選択肢
+        # - v5 専用: v5 オプション欄（voice/style caption・データセット）
+        # EMA・早期停止欄は両世代で有効なので常時表示（v2.80 の v5 移植）。
+        _LEGACY_OPTIMIZERS = ["muon", "adamw", "lion", "ademamix", "sgd"]
+        _V5_OPTIMIZERS = ["muon", "adamw"]
+
         def _toggle_generation_log_ui(model_version_choice):
             _choice = str(model_version_choice or "")
-            return (gr.update(visible=_choice in ("legacy", "auto")),
-                    gr.update(visible=_choice in ("v5", "auto")))
+            show_legacy = _choice in ("legacy", "auto")
+            show_v5 = _choice in ("v5", "auto")
+            return (gr.update(visible=show_legacy),
+                    gr.update(visible=show_v5),
+                    gr.update(visible=show_legacy),
+                    gr.update(visible=show_legacy),
+                    gr.update(visible=show_legacy),
+                    gr.update(visible=show_legacy),
+                    gr.update(visible=show_v5),
+                    gr.update(choices=_LEGACY_OPTIMIZERS if show_legacy else _V5_OPTIMIZERS))
 
         train_model_version.change(
             _toggle_generation_log_ui,
             inputs=[train_model_version],
-            outputs=[t_legacy_metrics_acc, t_v5_metrics_acc],
+            outputs=[t_legacy_metrics_acc, t_v5_metrics_acc,
+                     train_attention_backend,
+                     t_max_latent_steps, t_fixed_target_latent_steps, t_fixed_target_full_mask,
+                     t_v5_options_acc,
+                     t_optimizer],
         )
 
         def _load_preset(config_path: str):
