@@ -17,15 +17,16 @@ import train
 
 ROOT = Path(__file__).resolve().parents[1]
 V5_CONFIGS = (
-    "train_v5_small_vram8.yaml",
-    "train_v5_small_vram12.yaml",
-    "train_v5_small_vram16.yaml",
+    "train_v5_small_general.yaml",
     "train_v5_small_tiny.yaml",
     "old_preset/train_v5_small.yaml",
     "old_preset/train_v5_small_duration.yaml",
     "old_preset/train_v5_small_lora.yaml",
     "old_preset/train_v5_small_meanflow.yaml",
     "old_preset/train_v5_small_speaker_inversion.yaml",
+    "old_preset/train_v5_small_vram8.yaml",
+    "old_preset/train_v5_small_vram12.yaml",
+    "old_preset/train_v5_small_vram16.yaml",
 )
 
 
@@ -85,7 +86,7 @@ class TrainGenerationTests(unittest.TestCase):
         return chosen[0]
 
     def test_v5_config_delegates_to_upstream_pipeline(self):
-        config = str(ROOT / "configs" / "train_v5_small_vram16.yaml")
+        config = str(ROOT / "configs" / "train_v5_small_general.yaml")
         self.assertEqual(self._run_main("--config", config, "--manifest", "m.jsonl"), "v5")
 
     def test_legacy_config_and_no_config_use_legacy_main(self):
@@ -111,7 +112,7 @@ class TrainHelpDispatchTests(unittest.TestCase):
         return proc.stdout
 
     def test_v5_config_shows_upstream_v5_options(self):
-        help_text = self.run_help("--config", str(ROOT / "configs" / "train_v5_small_vram16.yaml"))
+        help_text = self.run_help("--config", str(ROOT / "configs" / "train_v5_small_general.yaml"))
         self.assertIn("--tag-dropout", help_text)
         self.assertNotIn("--max-caption-len", help_text)
 

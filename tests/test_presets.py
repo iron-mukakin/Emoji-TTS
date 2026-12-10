@@ -90,7 +90,7 @@ class PresetFilesTests(unittest.TestCase):
                 errors = validate_run_config(run)
                 self.assertEqual(errors, [], msg=path.name)
                 checked += 1
-        self.assertEqual(checked, 4, msg="v5プリセットは8/12/16/tinyの4つ")
+        self.assertEqual(checked, 2, msg="v5プリセットは汎用/generalとtinyの2つ")
 
     def test_lora_tab_presets_have_full_gui_key_set(self):
         required = _lora_required_keys()
@@ -118,16 +118,21 @@ class PresetFilesTests(unittest.TestCase):
             "train_v3_voicedesign.yaml",
             "train_v4_small.yaml",
             "train_v4_large.yaml",
-            "train_v5_small_vram8.yaml",
-            "train_v5_small_vram12.yaml",
-            "train_v5_small_vram16.yaml",
+            "train_v5_small_general.yaml",
             "train_v5_small_tiny.yaml",
         ):
             self.assertTrue((CONFIGS / name).is_file(), msg=name)
 
     def test_archived_presets_stay_archived(self):
         # ルートに旧プリセット名が復活していないこと（old_preset/ へ退避済み）。
-        for name in ("train_500m_v2.yaml", "my_config.yaml", "train_v5_small.yaml"):
+        for name in (
+            "train_500m_v2.yaml",
+            "my_config.yaml",
+            "train_v5_small.yaml",
+            "train_v5_small_vram8.yaml",
+            "train_v5_small_vram12.yaml",
+            "train_v5_small_vram16.yaml",
+        ):
             self.assertFalse((CONFIGS / name).is_file(), msg=name)
             self.assertTrue((CONFIGS / "old_preset" / name).is_file(), msg=name)
 

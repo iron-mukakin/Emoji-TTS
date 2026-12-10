@@ -94,7 +94,7 @@ LOGS_DIR         = BASE_DIR / "logs"
 OUTPUTS_DIR      = BASE_DIR / "outputs_gradio"
 LORA_DIR         = BASE_DIR / "lora"
 DEFAULT_HF_REPO  = "Aratako/Irodori-TTS-v4.1-Small"
-DEFAULT_CONFIG   = "train_v5_small_vram16.yaml"
+DEFAULT_CONFIG   = "train_v5_small_general.yaml"
 DEFAULT_PREPARE_CODEC_REPO = "Aratako/Semantic-DACVAE-Japanese-32dim"
 PREPARE_CODEC_REPO_CHOICES = [
     "Aratako/Semantic-DACVAE-Japanese-32dim",  # v2/v3/v4 (dim32)

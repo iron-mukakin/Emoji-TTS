@@ -19,9 +19,7 @@
 | `train_v3_voicedesign.yaml` | v3-VoiceDesign (+caption) | 12GB 安全側 |
 | `train_v4_small.yaml` | v4-Small / v4.1-Small | 12GB 安全側 |
 | `train_v4_large.yaml` | v4-Large | 24GB 推奨（12GB は厳しい） |
-| `train_v5_small_vram8.yaml` | v5-Small | 8GB（スモークテスト用。全量学習は不可） |
-| `train_v5_small_vram12.yaml` | v5-Small | 12GB（境界的。OOM なら LoRA へ） |
-| `train_v5_small_vram16.yaml` | v5-Small | 16GB（batch=1・activation 保守化。GPU をほぼ空ける前提） |
+| `train_v5_small_general.yaml` | v5-Small | 12〜16GB 汎用（1本。batch=1・activation 保守化。全量学習は GPU をほぼ空けたときだけ成立。12GB は冒頭コメントの値へさらに保守化） |
 | `train_v5_small_tiny.yaml` | v5-Small | 検証用ミニマム（tests/ が参照） |
 
 VRAM tier の数字は実測ログに基づく。**教訓（2026-12-10 15:33 実測,
@@ -56,4 +54,4 @@ v5: 上流の `diffusion_attn` 既定）。
 
 プリセットの値を変えたら、ファイル冒頭のコメントに
 「いつ・どのログの実測で変えたか」を一行残すこと
-（例: `train_v5_small_vram16.yaml` の logs/train_20261210_032225.log 参照）。
+（例: `train_v5_small_general.yaml` の logs/train_20261210_032225.log 参照）。
