@@ -2,8 +2,8 @@
 # Gradio の LoRA学習タブ「プリセット読み込み」で利用可能。
 # ベースモデルは UI で checkpoints/Aratako_Irodori-TTS-v5-Small/model.safetensors を選択。
 #
-# 16GB 実測（lora_v5_small_vram16.yaml 参照）からの外推。OOM 場合は batch_size を
-# 半減。resources= 行（--resource-logging）で空きを見て増やす。
+# 16GB 実測（lora_v5_small_vram16.yaml 参照）から一段保守側に外推（batch 2 / grad_accum 4）。
+# resources= 行の peak が device_free を下回っていれば batch_size を 1 刻みで増やす。
 # target_modules/modules_to_save = auto は v5 の上流既定に解決される。
 lora:
   lora_rank: 16
@@ -19,8 +19,8 @@ lora:
   es_min_delta: 0.01
   use_ema: true
   ema_decay: 0.9999
-  batch_size: 4
-  grad_accum: 2
+  batch_size: 2
+  grad_accum: 4
   lr: 0.0001
   optimizer: adamw
   lr_scheduler: none

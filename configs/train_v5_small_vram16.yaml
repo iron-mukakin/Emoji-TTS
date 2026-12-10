@@ -1,15 +1,19 @@
-# Irodori-TTS v5 Small 全量学習プリセット（VRAM 16GB 向け・暫定値）。
+# Irodori-TTS v5 Small 全量学習プリセット（VRAM 16GB 向け）。
 #
-# 実測根拠（RTX 5060 Ti 16GB、2026-12-10 03:22 の学習ログ logs/train_20261210_032225.log）:
-#   - fp32 保持の weight+grad+optimizer state の静的な下限 ≈ 11.0GiB（全1160Mパラメータ学習）。
-#   - step 1 の過渡ピーク peak=17.8GiB / CUDA reserved=18.6GiB でデバイスカパシティ
-#     (15.9GiB) を超過。システムRAM借用で完走したが実質余裕ゼロ（4.8s/step）。
-#   → そのため batch_size は 1 に固定。batch を増やす余地はこのカードには無い。
-#     速度が必要な場合は LoRA 学習プリセット（lora_v5_small_vram16.yaml）を使うこと。
+# 実測根拠:
+# - logs/train_20261210_032225.log（GPU ほぼ専有）: fp32 保持の weight+grad+optimizer state の
+#   静的下限 ≈ 11.0GiB（全1160Mパラメータ学習）。step 1 ピーク peak=17.8GiB で
+#   デバイスカパシティ (15.9GiB) を超過し、システムRAM借用で完走（4.8s/step）。
+# - logs/train_20261210_153321.log（デスクトップ等が ≈5.5GiB 使用中）: 空き 10.3GiB では
+#   静的下限 11.0GiB が収まらず全面的に RAM へ漏れ 28〜39s/step。
+#   → 全量学習は GPU をほぼ空けたときだけ成立。日常運用では LoRA 学習
+#     （lora_v5_small_vram16.yaml）を使うこと。
+# 対策として activation 側（clip/reference/caption 長）を保守化し、実データ（短いclip）
+# に合わせている。batch_size は 1 固定（これ以上増やす余地はこのカードには無い）。
 #
-# 詰め方: このまま数ステップ実行し、学習ログの resources= 行（GUI v2.60 以降で自動出力）の
-#   device_free に空きがあれば max_text_len / ref_max_seconds / max_clip_frames を
-#   段階的に増やす。OOM したら逆に下げるか LoRA へ切り替える。
+# 詰め方: 学習ログの resources= 行（GUI v2.60 以降で自動出力）の proc_cuda peak が
+# device_free に収まっていれば速度は出ている。OOM・減速時はさらに
+# max_text_len / ref_max_seconds / max_clip_frames を下げる。
 # Gradio 学習タブで使う場合は「モデル世代（学習対象）」= v5、再開設定で
 #   公式チェックポイント（checkpoints/Aratako_Irodori-TTS-v5-Small/…）を指定する。
 model:
@@ -64,9 +68,10 @@ model:
   prefix_patch_size: 4
 train:
   train_mode: rf
-  # 実測に基づき batch=1 固定（メモリ節約は gradient_checkpointing。速度は grad_accum で稼ぐ）。
+  # 実測に基づき batch=1 固定（メモリ節約は gradient_checkpointing）。
+  # grad_accum は 15:33 実測の減速を受け 4→2 に緩めた（11件の個人データでは実効4でも過剰）。
   batch_size: 1
-  gradient_accumulation_steps: 4
+  gradient_accumulation_steps: 2
   num_workers: 4
   dataloader_persistent_workers: false
   dataloader_prefetch_factor: 2
@@ -91,10 +96,11 @@ train:
   stable_steps: 1700
   min_lr_scale: 0.01
   max_steps: 2000
-  # 実測で動いた値。resources= 行に空きが出たら増やす。
-  max_text_len: 256
-  max_voice_len: 256
-  max_style_len: 256
+  # 15:33 実測の RAM 漏れを受け activation 側を保守化。
+  # voice/style caption は短い定型文なので 64 で十分。text/clip も個人データの実長に合わせる。
+  max_text_len: 192
+  max_voice_len: 64
+  max_style_len: 64
   text_condition_dropout: 0.1
   tag_dropout: 0.1
   speaker_condition_dropout: 0.1
@@ -103,7 +109,8 @@ train:
   style_condition_dropout: 0.1
   style_condition_dropout_tagged: 0.3
   ref_min_seconds: 1.0
-  ref_max_seconds: 30.0
+  # reference は実データ（短い音声）に対し 30.0 は過剰。RAM 漏れ防止のため下げる。
+  ref_max_seconds: 12.0
   duration_loss_weight: 1.0
   duration_huber_delta: 0.1
   log_every: 10
@@ -134,13 +141,10 @@ train:
     "</stress>": ["</", "stress"]
     "<forceful>": ["力強く"]
     "</forceful>": ["</", "力強く"]
-  # Clips longer than 750 frames are read four times per epoch.
-  length_repeat:
-    - [750, 4]
 sampling:
-  # 実測で動いた値（latent frames, 25Hz）。
-  max_clip_frames: 750
-  max_prefix_frames: 750
+  # 15:33 実測の RAM 漏れを受け 750→500 latent frames（25Hz, 20秒）へ保守化。
+  max_clip_frames: 500
+  max_prefix_frames: 500
   min_frames: 25
   full_probability: 0.9
   start_probability: 0.1

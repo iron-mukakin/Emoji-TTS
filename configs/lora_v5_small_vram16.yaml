@@ -2,11 +2,16 @@
 # Gradio の LoRA学習タブ「プリセット読み込み」で利用可能。
 # ベースモデルは UI で checkpoints/Aratako_Irodori-TTS-v5-Small/model.safetensors を選択。
 #
-# 実測根拠: ベース凍結の LoRA は fp32 weight+grad+optimizer state ≈ 11GiB の全量学習と
-# 違い、ベース bf16 ≈ 2.4GiB + _ADAPTER_( trainable ≈ 33M ) の枠で学習できる
-# （2026-12-10 00:54 の LoRA 実行ログで batch既定値のまま完動）。
-# batch_size は VRAM に応じて: 16GB=8 / 12GB=4 / 8GB=2（grad_checkpoint 併用）。
-# OOM 場合は batch_size を半減、resources= 行（--resource-logging）で空きを見て増やす。
+# 実測根拠:
+# - logs/lora_train_20261210_153613.log（batch=8, grad_accum=2, デスクトップ等が ≈5.9GiB 使用中）:
+#   proc_cuda peak=7.8GiB / reserved=8.3GiB で VRAM には収まった（漏れなし）。
+#   ただし実効 batch 16（1〜2秒のclip 11件に対して過大）で 1step≈21s。
+# - ベース凍結の LoRA は全量学習と違い fp32 state の静的下限（≈11GiB）が無い
+#   （ベース bf16 ≈ 2.4GiB + trainable ≈ 33M の枠で学習できる）。
+# → 保守化: batch_size 8→4（16GB=4 / 12GB=2 / 8GB=1、grad_checkpoint は 8GB のみ）。
+#   resources= 行の peak が device_free に収まっていれば batch を 1 刻みで増やす。
+# 注: v5 LoRA 経路の reference 上限（ref_max_seconds=120）は CLI 未経由の既定値。
+#   長い参照音声を含むデータセットではデータ側で短くしておくこと。
 # target_modules/modules_to_save = auto は v5 の上流既定
 # （diffusion attention 限定 LoRA + Duration Predictor があれば全パラメータ学習）に解決される。
 lora:
@@ -23,7 +28,7 @@ lora:
   es_min_delta: 0.01
   use_ema: true
   ema_decay: 0.9999
-  batch_size: 8
+  batch_size: 4
   grad_accum: 2
   lr: 0.0001
   optimizer: adamw

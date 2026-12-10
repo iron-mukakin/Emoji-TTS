@@ -81,9 +81,9 @@ train:
   min_lr_scale: 0.01
   # スモークテスト用の小さな値。
   max_steps: 10
-  max_text_len: 192
-  max_voice_len: 192
-  max_style_len: 192
+  max_text_len: 128
+  max_voice_len: 64
+  max_style_len: 64
   text_condition_dropout: 0.1
   tag_dropout: 0.1
   speaker_condition_dropout: 0.1
@@ -92,7 +92,7 @@ train:
   style_condition_dropout: 0.1
   style_condition_dropout_tagged: 0.3
   ref_min_seconds: 1.0
-  ref_max_seconds: 10.0
+  ref_max_seconds: 8.0
   duration_loss_weight: 1.0
   duration_huber_delta: 0.1
   log_every: 1
@@ -107,8 +107,8 @@ train:
   valid_every: 0
   seed: 0
 sampling:
-  max_clip_frames: 300
-  max_prefix_frames: 300
+  max_clip_frames: 256
+  max_prefix_frames: 256
   min_frames: 25
   full_probability: 0.9
   start_probability: 0.1

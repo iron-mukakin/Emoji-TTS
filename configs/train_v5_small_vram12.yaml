@@ -1,11 +1,14 @@
 # Irodori-TTS v5 Small 全量学習プリセット（VRAM 12GB 向け・暫定値）。
 #
 # 実測からの外推（RTX 5060 Ti 16GB 実測: fp32 保持の weight+grad+optimizer state の
-# 静的下限だけで ≈ 11.0GiB。詳細は train_v5_small_vram16.yaml のコメント参照）:
+# 静的下限だけで ≈ 11.0GiB。logs/train_20261210_153321.log ではデスクトップ等が
+# ≈5.5GiB 使った状態で学習し、静的下限が収まらず 28〜39s/step に減速した。
+# 詳細は train_v5_small_vram16.yaml のコメント参照）:
 #   12GB では静的下限がほぼ枠を使い切るため、全量学習は境界的（デスクトップ等の
 #   GPU 使用量次第で OOM）。まずこの設定で数ステップ実行し、resources= 行の
-#   proc_cuda alloc / device_free を確認すること。OOM なら全量学習は諦めて
-#   LoRA 学習プリセット（lora_v5_small_vram12.yaml）を使うのが現実的。
+#   proc_cuda peak が device_free を下回ることを確認すること。OOM・減速なら全量学習は
+#   諦めて LoRA 学習プリセット（lora_v5_small_vram12.yaml）を使うのが現実的。
+# activation 側（caption/clip/reference 長）は 16GB 版と同じ方針で保守化してある。
 # Gradio 学習タブで使う場合は「モデル世代（学習対象）」= v5、再開設定で
 #   公式チェックポイント（checkpoints/Aratako_Irodori-TTS-v5-Small/…）を指定する。
 model:
@@ -60,9 +63,9 @@ model:
   prefix_patch_size: 4
 train:
   train_mode: rf
-  # batch は 1 固定（12GB ではこれ以上無い）。速度は grad_accum で稼ぐ。
+  # batch は 1 固定（12GB ではこれ以上無い）。grad_accum は保守的に 4。
   batch_size: 1
-  gradient_accumulation_steps: 8
+  gradient_accumulation_steps: 4
   num_workers: 4
   dataloader_persistent_workers: false
   dataloader_prefetch_factor: 2
@@ -87,10 +90,10 @@ train:
   stable_steps: 1700
   min_lr_scale: 0.01
   max_steps: 2000
-  # 16GB 実測値から activation 側を縮した暫定値。
-  max_text_len: 256
-  max_voice_len: 256
-  max_style_len: 256
+  # 16GB 版と同じ方針で activation 側を縮する（12GB ではさらに余裕を持たせる）。
+  max_text_len: 160
+  max_voice_len: 64
+  max_style_len: 64
   text_condition_dropout: 0.1
   tag_dropout: 0.1
   speaker_condition_dropout: 0.1
@@ -99,7 +102,7 @@ train:
   style_condition_dropout: 0.1
   style_condition_dropout_tagged: 0.3
   ref_min_seconds: 1.0
-  ref_max_seconds: 15.0
+  ref_max_seconds: 10.0
   duration_loss_weight: 1.0
   duration_huber_delta: 0.1
   log_every: 10
@@ -131,9 +134,9 @@ train:
     "<forceful>": ["力強く"]
     "</forceful>": ["</", "力強く"]
 sampling:
-  # 16GB 実測値(750)から縮した暫定値（latent frames, 25Hz）。
-  max_clip_frames: 500
-  max_prefix_frames: 500
+  # 12GB 向けに 400 latent frames（25Hz, 16秒）へ保守化（latent frames, 25Hz）。
+  max_clip_frames: 400
+  max_prefix_frames: 400
   min_frames: 25
   full_probability: 0.9
   start_probability: 0.1
