@@ -1,4 +1,4 @@
-> **適用範囲（フォーク版の注記）**: 絵文字スタイル制御は v1〜v4（レガシー経路）のチェックポイント対象です。v5 のテキスト内制御はインラインタグ（`[...]` と `<whisper>` 等の scoped tags）で行います。v5 のタグ記述は [docs/inference.md](inference.md) と [docs/tags.csv](tags.csv) を参照してください。
+> **適用範囲（フォーク版の注記）**: 絵文字スタイル制御は v1〜v4（レガシー経路）のチェックポイント対象です。v5 のテキスト内制御はインラインタグ（`[...]` と `<whisper>` 等の scoped tags）で行います。v5 のタグ記述は [docs/inference.md](inference.md) と [docs/tags.csv](tags.csv) を参照してください。Gradio 推論タブではckpt選択に連動してこの機構のUIが切り替わります（v1〜v4ckpt=絵文字パレット表示、v5ckpt=パレット非表示でv5パネルのインラインタグへ誘導。v2.70 の表示ゲーティング）。
 
 In this model, you can control sound effects, speaking styles, and emotional expressions in the audio by inserting the following emojis into your input text. You can also emphasize the effect by using the same emoji multiple times.
 

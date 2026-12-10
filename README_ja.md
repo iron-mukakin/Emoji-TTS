@@ -317,6 +317,7 @@ v5 のガイダンス調整・キャプションやタグの書き方の解説�
 ### タブ1: 推論（🔊）
 
 - **モデル読込** — `checkpoints/` 内のチェックポイント選択、またはHFリポジトリIDで直接ダウンロード。デバイス・精度の指定、コーデック自動選択、量子化ckpt・モデル世代（v5 / v1〜v4）の自動判定とヘッダー表示。
+- **世代・種別別の欄ゲーティング** — 選択中ckptのヘッダーから世代（v5 / v1〜v4）とサンプラ種別（MeanFlow / RF）を軽量判定し、欄の表示・有効化を切り替えます（v2.70）。v5ckptでは絵文字パレット（v1〜v4の絵文字スタイル制御。意味は [docs/EMOJI_ANNOTATIONS.md](docs/EMOJI_ANNOTATIONS.md)）を隠し、v5パネルのインラインタグ（`<whisper>…</whisper>` スコープドタグ・`[…]` 説明タグ）へ誘導するノートを表示。MeanFlowckptではCFG系制御（感情スタイルプリセット・スタイルスライダー・CFG設定・タイムスケジュール・truncation/rescale/話者KV）が学習時に焼き込まれているため無効化され、パネル内に説明ノートを表示します（エンジン側でも無視されます）。v5+MeanFlowではVoice caption欄も隠れます（エンジンが拒否）。
 - **LoRAアダプタ** — `lora/` 内のアダプタ選択、スケール（0.0–2.0）、無効化モジュールの指定。
 - **参照音声** — ①直接アップロード ②スピーカーライブラリ ③スピーカー登録（`speakers/{name}/` に `ref.wav` / `ref.pt` / `profile.json` を保存） ④Speaker Inversion（v4系・v5の話者トークン学習が生成した `*.speaker.safetensors` を選択。参照音声不要）。
 - **v5セクション** — v5チェックポイント読込時のみ表示。Voice caption / Style caption 欄、continuation（元音声 + 文字起こし）、テキスト欄のタグ補完（[docs/tags.csv](docs/tags.csv) の頻出タグからサジェスト、scoped tag ボタン）。Voice / Style / タグのCFGもこのセクションにあります。
@@ -396,22 +397,22 @@ uv run python prepare_manifest.py \
 
 ### タブ4: 学習（🏋️）
 
-フルファインチューニング（Multi-GPU DDP対応）。`train.py` は `--config` の内容からモデル世代を判定し、**v5 は上流の学習パイプライン（`irodori_tts/training/`）へ委譲**、v1〜v4 はレガシー実装で学習します。v5 を選択した場合、下表の EMA・検証・Early Stopping・メトリクスログなどの項目は利用できません（v5 パイプラインに対応オプションが無いため。v5 学習の手順は [docs/training.md](docs/training.md)）。
+フルファインチューニング（Multi-GPU DDP対応）。`train.py` は `--config` の内容からモデル世代を判定し、**v5 は上流の学習パイプライン（`irodori_tts/training/`）へ委譲**、v1〜v4 はレガシー実装で学習します。EMA・検証・Early Stopping は両世代で利用できます（v5 への移植はフォーク拡張、v2.80）。世代専用欄はモデルバージョン選択で自動表示切替され、v5 選択時はメトリクスJSONLログ・Attentionバックエンド・`max_latent_steps`/`fixed_target` 系・オプティマイザ `lion`/`ademamix`/`sgd` が隠れ、逆世代選択時は v5 専用欄（voice/style caption 等）が隠れます（v5 学習の手順は [docs/training.md](docs/training.md)）。
 
 | グループ | 内容 |
 |---|---|
 | ベースモデル | `.safetensors`（step 0から）/ `.pt`チェックポイント（step・optimizer状態含む）から再開。量子化ckptは使用不可 |
 | バッチ | バッチサイズ、勾配蓄積、DataLoaderワーカー |
-| オプティマイザ | `muon` / `adamw` / `lion` / `ademamix` / `sgd`（YAML設定経由。CLIフラグは `muon`/`adamw` のみ） |
+| オプティマイザ | `muon` / `adamw` / `lion` / `ademamix` / `sgd`（レガシー。YAML設定経由。CLIフラグは `muon`/`adamw` のみ。v5 は `muon`/`adamw` のみで、GUIの選択肢は世代選択に連動） |
 | スケジューラ | `wsd`（warmup→stable→decay）/ `cosine` / `none` |
 | 精度 | `bf16` / `fp32` |
-| Attentionバックエンド | `sdpa`（推奨）/ `flash2` / `eager` |
+| Attentionバックエンド | `sdpa`（推奨）/ `flash2` / `eager`（v1〜v4のみ。v5スタックに概念がなく、欄は非表示） |
 | 正則化 | テキスト/キャプション/話者条件dropout、タイムステップ層化サンプリング |
 | Duration学習 | `duration_loss_weight` 等（Duration Predictor対応モデル） |
-| 検証 | 検証分割率、検証間隔、Early Stopping |
-| EMA | 推論用チェックポイントのためのEMA（既定はEMA版保存、`--save-full` で学習再開可能なフル版も） |
+| 検証 | 検証分割率、検証間隔、Early Stopping（v1〜v5共通。v5への移植はフォーク拡張 v2.80） |
+| EMA | 推論用チェックポイントのためのEMA（既定はEMA版保存、`--save-full` で学習再開可能なフル版も。v1〜v5共通。v5では本体 `.pt` に加え `<stem>_ema.pt` sidecar 保存、`--save-full` は受理のみのno-op） |
 | チェックポイント | 保存間隔、EMAのみ / EMA+フル |
-| ログ | メトリクスJSONL（`logs/`）、ログ間隔、リアルタイムLoss/LRグラフ、終了時にTensorBoardイベント生成 |
+| ログ | メトリクスJSONL（`logs/`）、ログ間隔、リアルタイムLoss/LRグラフ、終了時にTensorBoardイベント生成（レガシー専用欄。v5は上流パイプラインのレポート） |
 
 プリセットは `configs/` のYAMLをプルダウン選択・保存・更新できます。コマンドプレビューで実行CLIをリアルタイム表示します。
 
@@ -440,14 +441,15 @@ uv run torchrun --nproc_per_node 4 train.py \
 
 | 設定 | 既定値 | 説明 |
 |---|---|---|
-| モデルバージョン | `auto` | `auto` はベースチェックポイントから自動判別（検出結果はUIに表示、v5ベースにも対応）。明示選択するとそのバージョンのLoRA既定値に切替 |
+| モデル世代 | `v5` | ベースモデルの世代を明示選択（v2.61）。`auto` はベースチェックポイントから自動判別（検出結果はUIに表示）。明示選択はベースモデルと一致必須（不一致時は開始時エラー）。選択した世代のLoRA既定値にも切替 |
 | LoRA rank | `16` | 低ランク次元 |
 | lora_alpha | `32.0` | スケーリング係数 |
 | lora_dropout | `0.05` | Dropout率 |
 | 対象モジュール | `auto` | `auto` = バージョン既定値（v1〜v3: `wq,wk,wv,wo` / v4系: 拡散attention限定regex。事前学習バックボーンは対象外 / v5: 上流プリセット `diffusion_attn`・対象 `auto`）。カンマ区切り list や `^` 始まり正規表現1本の直接指定も可 |
 | modules_to_save | `auto` | LoRAなしで全パラメータ学習するモジュール。`auto` = v4系: `duration_predictor` / v5: 上流既定 / その他: なし |
+| オプティマイザ | `adamw` | `adamw` / `muon`（v5ベース＝上流v5学習のオプティマイザ。他は開始時にエラー）。v1〜v4ベースは `lion` / `ademamix` も選択可。選択肢は世代選択に連動（v2.85） |
 | 保存モード | EMAのみ | `EMAのみ`（推論用）/ `EMA + full`（学習再開可） |
-| Attentionバックエンド | `sdpa` | `sdpa` / `flash2` / `sage` / `eager` |
+| Attentionバックエンド | `sdpa` | `sdpa` / `flash2` / `sage` / `eager`（v1〜v4のみ。v5ベースでは欄非表示・v5経路では適用されず） |
 | EMA / Early Stopping / Resume | — | 学習継続・早期停止・`_full`アダプタからの再開（v5ベースでも保存契約・EMA・早期停止は共通） |
 
 v5系向けプリセット `configs/train_v5_small_lora.yaml`、v4系向けプリセット `configs/train_v4_small_lora.yaml` を同梱しています。

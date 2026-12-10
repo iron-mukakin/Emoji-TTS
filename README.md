@@ -317,6 +317,7 @@ The v5 control guide (tags, captions, guidance) is [docs/inference.md](docs/infe
 ### Tab 1: Inference (🔊)
 
 - **Model loading** — Select a checkpoint under `checkpoints/`, or download directly by HF repo ID. Device and precision selection. Codec auto-selection, quantized checkpoint detection, and model generation (v5 / v1–v4) detection are automatic and shown in the header.
+- **Version/type field gating** — The selected checkpoint's generation (v5 / v1–v4) and sampler type (MeanFlow / RF) are detected from its header, and some fields switch display/enablement accordingly (v2.70). For v5 checkpoints the emoji palette (v1–v4 emoji style control inserting annotations at the text cursor; see [docs/EMOJI_ANNOTATIONS.md](docs/EMOJI_ANNOTATIONS.md)) is hidden and a note pointing to the v5 panel's inline tags (`<whisper>…</whisper>` scoped tags, `[…]` description tags) is shown instead. For MeanFlow checkpoints the CFG-related controls (emotion style presets, style sliders, CFG settings, timestep schedule, truncation/rescale/speaker-KV) are disabled because they are baked in at training time (the engine ignores them too) and an explanatory note is shown in the panel. For v5 MeanFlow checkpoints the Voice caption field is also hidden (the engine rejects it).
 - **LoRA adapter** — Select an adapter under `lora/`, adjust scale (0.0–2.0), disable specific modules.
 - **Reference audio** — ① Direct upload ② Speaker library ③ Speaker registration (saves `ref.wav` / `ref.pt` / `profile.json` under `speakers/{name}/`) ④ Speaker Inversion embedding (select a `*.speaker.safetensors` produced by v4-family / v5 speaker-inversion training; no reference audio needed).
 - **v5 section** — Shown only when a v5 checkpoint is loaded: Voice caption / Style caption fields, continuation (original audio + transcript), tag completion in the text field (suggestions from [docs/tags.csv](docs/tags.csv), scoped-tag buttons), and the Voice / Style / tag CFG controls.
@@ -396,22 +397,22 @@ Output manifest format:
 
 ### Tab 4: Training (🏋️)
 
-Full fine-tuning with optional Multi-GPU DDP. `train.py` detects the model generation from `--config`: **v5 configs are delegated to the upstream training pipeline (`irodori_tts/training/`)**, while v1–v4 train with the legacy implementation. When a v5 config is selected, the EMA, validation, Early Stopping and metrics-logging rows below are unavailable (the v5 pipeline has no such options; see [docs/training.md](docs/training.md) for the v5 workflow).
+Full fine-tuning with optional Multi-GPU DDP. `train.py` detects the model generation from `--config`: **v5 configs are delegated to the upstream training pipeline (`irodori_tts/training/`)**, while v1–v4 train with the legacy implementation. EMA, validation and Early Stopping are available for both generations (the v5 port is a fork extension, v2.80). Generation-specific fields toggle automatically with the model-version selection: selecting v5 hides the metrics-JSONL logging, Attention Backend, `max_latent_steps`/`fixed_target` options and the `lion`/`ademamix`/`sgd` optimizers, while selecting a legacy generation hides the v5-only fields (voice/style captions etc.; see [docs/training.md](docs/training.md) for the v5 workflow).
 
 | Group | Options |
 |---|---|
 | Base model | Resume from `.safetensors` (step 0) or `.pt` checkpoint (step/optimizer state restored). Quantized checkpoints not allowed |
 | Batch | Batch size, gradient accumulation, DataLoader workers |
-| Optimizer | `muon` / `adamw` / `lion` / `ademamix` / `sgd` (via YAML config; the CLI flag accepts `muon`/`adamw` only) |
+| Optimizer | `muon` / `adamw` / `lion` / `ademamix` / `sgd` (legacy; via YAML config; the CLI flag accepts `muon`/`adamw` only. v5 accepts `muon`/`adamw` only, and the GUI choices follow the generation selection) |
 | Scheduler | `wsd` (warmup→stable→decay) / `cosine` / `none` |
 | Precision | `bf16` / `fp32` |
-| Attention backend | `sdpa` (recommended) / `flash2` / `eager` |
+| Attention backend | `sdpa` (recommended) / `flash2` / `eager` (legacy only; the v5 stack has no such concept and the field is hidden) |
 | Regularization | Text/caption/speaker condition dropout, timestep stratified sampling |
 | Duration training | `duration_loss_weight` etc. (Duration Predictor models) |
-| Validation | Validation split ratio, validation interval, Early Stopping |
-| EMA | EMA for inference-quality checkpoints (EMA-only by default; `--save-full` also saves a resumable full checkpoint) |
+| Validation | Validation split ratio, validation interval, Early Stopping (both v1–v5; the v5 port is a fork extension, v2.80) |
+| EMA | EMA for inference-quality checkpoints (EMA-only by default; `--save-full` also saves a resumable full checkpoint). Both v1–v5 (v5 keeps the main `.pt` plus a `<stem>_ema.pt` sidecar; `--save-full` is accepted as a no-op) |
 | Checkpoint | Save interval, EMA-only or EMA+Full |
-| Logging | Metrics JSONL (`logs/`), log interval, live loss/LR graph, TensorBoard events on completion |
+| Logging | Metrics JSONL (`logs/`), log interval, live loss/LR graph, TensorBoard events on completion (legacy-only fields; v5 reports through the upstream pipeline) |
 
 Presets (YAML under `configs/`) can be selected, saved, and updated from the dropdown. A live command preview shows the exact CLI being run.
 
@@ -440,14 +441,15 @@ Trains a LoRA adapter on top of a frozen base model (`peft` bundled).
 
 | Setting | Default | Description |
 |---|---|---|
-| Model version | `auto` | `auto` detects the version from the base checkpoint; the detected version is shown in the UI (v5 bases supported). Selecting a version explicitly switches the LoRA defaults |
+| Model version | `v5` | Explicitly select the base model generation (v2.61). `auto` detects the version from the base checkpoint (the detected version is shown in the UI). An explicit selection must match the base model (start-time error otherwise). It also switches the LoRA defaults of that generation |
 | LoRA rank | `16` | Low-rank dimension |
 | lora_alpha | `32.0` | Scaling factor |
 | lora_dropout | `0.05` | Dropout rate |
 | Target modules | `auto` | `auto` = per-version default (v1–v3: `wq,wk,wv,wo` / v4: diffusion-attention-only regex, pretrained backbone excluded / v5: upstream `diffusion_attn` preset with `auto` targets). Comma-separated lists and a single `^`-anchored regex are also accepted |
 | modules_to_save | `auto` | Modules fully trained without LoRA. `auto` = v4: `duration_predictor` / v5: upstream defaults / others: none |
+| Optimizer | `adamw` | `adamw` / `muon` (v5 bases = the upstream v5 optimizers; others are rejected at start). `lion` / `ademamix` also selectable for v1–v4 bases. Choices follow the generation selection (v2.85) |
 | Save mode | EMA only | `EMA only` (inference) or `EMA + full` (resumable) |
-| Attention backend | `sdpa` | `sdpa` / `flash2` / `sage` / `eager` |
+| Attention backend | `sdpa` | `sdpa` / `flash2` / `sage` / `eager` (legacy only; hidden for v5 bases and not applied on the v5 path) |
 | EMA / Early Stopping / Resume | — | Continue training from an existing `_full` adapter folder; early stop on validation loss (the save contract, EMA and early stopping also apply to v5 bases) |
 
 Ready-made presets are provided at `configs/train_v5_small_lora.yaml` (v5) and `configs/train_v4_small_lora.yaml` (v4).
