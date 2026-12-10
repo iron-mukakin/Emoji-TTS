@@ -72,6 +72,13 @@ class SamplingRequest:
     # Runtime LoRA adapter directory; None (or a name such as "none", see
     # BASE_MODEL_ADAPTER_NAMES) runs the base model.
     lora_adapter: str | None = None
+    # Overrides for that adapter. ``lora_scale`` multiplies the scaling the adapter was
+    # saved with (1.0 = unchanged) and ``lora_disabled_modules`` lists full module names
+    # (as in ``model.named_modules()``) to switch off. Same meaning as the legacy v1〜v4
+    # runtime's fields; upstream v5 has no equivalents and always uses the adapter's own
+    # scales. (fork extension)
+    lora_scale: float = 1.0
+    lora_disabled_modules: tuple[str, ...] = ()
 
     # --- length of the generated audio
     # None lets the Duration Predictor decide; duration_scale then stretches its result.
@@ -243,6 +250,8 @@ def batch_compatibility_key(
     )
     return (
         req.lora_adapter_dir,
+        req.lora_scale,
+        tuple(sorted(req.lora_disabled_modules)),
         req.num_steps,
         req.cfg_guidance_mode,
         req.cfg_scale_text,

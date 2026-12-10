@@ -923,5 +923,116 @@ class GenerationLogUiToggleTests(unittest.TestCase):
         )
 
 
+# --- 推論タブ: ckpt先読み（MeanFlow判定）と Phase A3 のUIゲーティング -----------------------
+
+
+class CheckpointPeekMeanflowTests(unittest.TestCase):
+    """ckpt設定の軽量先読み: 版数判定と同じヘッダから flow_parameterization を読む。"""
+
+    @staticmethod
+    def _write_ckpt(tmp: Path, config: dict, name: str) -> Path:
+        import json
+
+        import torch
+        from safetensors.torch import save_file
+
+        path = tmp / name
+        save_file({"dummy": torch.zeros(1)}, str(path),
+                  metadata={"config_json": json.dumps(config)})
+        return path
+
+    def test_meanflow_peek_reads_flow_parameterization(self):
+        from gui_src.runtime import (
+            _peek_meanflow_from_checkpoint,
+            _peek_model_version_from_checkpoint,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            meanflow = self._write_ckpt(
+                tmp_path,
+                {**_V5_MODEL_SECTION, "flow_parameterization": "meanflow"},
+                "mf.safetensors",
+            )
+            rf = self._write_ckpt(tmp_path, dict(_V5_MODEL_SECTION), "rf.safetensors")
+            # キー無しは rf_velocity（エンジン側 config.py と同じ既定）。
+            self.assertTrue(_peek_meanflow_from_checkpoint(str(meanflow)))
+            self.assertFalse(_peek_meanflow_from_checkpoint(str(rf)))
+            # 判定不能（ファイル無し）は False。
+            self.assertFalse(_peek_meanflow_from_checkpoint(str(tmp_path / "absent.safetensors")))
+            # 同一ヘッダの版数判定は引き続き v5（回帰ガード）。
+            self.assertEqual(_peek_model_version_from_checkpoint(str(meanflow)), "v5")
+
+
+@unittest.skipUnless(_HAS_GRADIO, "gradio が未インストール")
+class InferenceCkptGatingTests(unittest.TestCase):
+    """推論タブの ckpt 種別による表示・有効化切り替え (Phase A3)。
+
+    build_inference_tab 内のネスト関数なので、ソースガードで不変量を固定する。
+    """
+
+    def setUp(self):
+        import inspect
+
+        from gui_src.ui import inference as ui_inference
+
+        self.source = inspect.getsource(ui_inference.build_inference_tab)
+
+    def test_emoji_palette_has_visibility_handle_and_v5_note(self):
+        # 表示切替にはハンドルが必要なため build_emoji_palette の戻り値を受け取る。
+        self.assertRegex(
+            self.source, r"emoji_palette = build_emoji_palette\(infer_text, open=False\)"
+        )
+        # v5 向け代替機能（インラインタグ）説明文は初期非表示。
+        at = self.source.index("v5_tag_palette_note = gr.Markdown(")
+        self.assertIn("visible=False", self.source[at:at + 600])
+
+    def test_gating_wired_to_checkpoint_change_and_model_load(self):
+        # ckpt 選択時のハンドラ: v5 アコーディオンに加えてゲーティング一覧を返す。
+        self.assertRegex(
+            self.source,
+            r"(?s)def _on_infer_checkpoint_version_change\(.*?"
+            r"is_v5, is_meanflow = _peek_ckpt_kind\(checkpoint\).*?"
+            r"outputs=\[v5_accordion\] \+ _GATING_OUTPUTS,",
+        )
+        # モデル読み込み時も同じゲーティングを適用する。
+        self.assertIn(
+            "caption_vd_accordion, infer_ref_accordion, v5_accordion] + _GATING_OUTPUTS,",
+            self.source,
+        )
+
+    def test_gated_components_match_the_fields_the_engine_ignores(self):
+        # _MEANFLOW_GATED はエンジンが無視する CFG 系フィールドのみ（Phase A3 決裁どおり）。
+        gated = self.source[self.source.index("_MEANFLOW_GATED = ["):]
+        gated = gated[:gated.index("]\n")]
+        for name in (
+            "preset_normal", "preset_strong", "preset_calm", "preset_bright", "preset_whisper",
+            "style_cfg_text", "style_cfg_speaker", "style_kv_scale", "style_trunc",
+            "t_schedule_mode", "sway_coeff",
+            "cfg_guidance_mode", "cfg_scale_text", "cfg_scale_speaker",
+            "cfg_scale_raw", "cfg_min_t", "cfg_max_t",
+            "rescale_k_raw", "rescale_sigma_raw",
+            "speaker_kv_min_t_raw", "speaker_kv_max_layers_raw",
+            "v5_cfg_scale_voice", "v5_cfg_scale_style", "v5_cfg_scale_tag",
+        ):
+            self.assertIn(name, gated, msg=f"{name} は MeanFlow で無効化する対象")
+        # 無関係な制御（ステップ数・シード・候補数・分割生成・KVキャッシュ）は対象外。
+        for name in ("num_steps", "seed_raw", "num_candidates", "multiline_mode",
+                     "context_kv_cache", "decode_mode"):
+            self.assertNotIn(name, gated, msg=f"{name} は MeanFlow でも有効なまま")
+
+    def test_gating_updates_match_engine_behavior(self):
+        gate = self.source[self.source.index("def _ckpt_gating_updates"):]
+        gate = gate[:gate.index("hf_dl_btn.click")]
+        # voice_caption は v5+MeanFlow でエンジンが ValueError 拒否 → 先回りして隠す。
+        self.assertIn("visible=is_v5 and not is_meanflow", gate)
+        # 絵文字パレットは v1〜v4 ckpt のみ表示（v5 は説明文へ差し替え）。
+        self.assertIn("visible=not is_v5", gate)
+        # 焼き込みCFGの説明は MeanFlow 判定時のみ表示。
+        self.assertIn("visible=is_meanflow", gate)
+        # CFG 系制御は MeanFlow で interactive=False（v5/v1〜v4 共通の判定）。
+        self.assertIn("gr.update(interactive=enable)", gate)
+
+
 if __name__ == "__main__":
     unittest.main()

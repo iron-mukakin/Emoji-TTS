@@ -16,6 +16,7 @@ from gui_src.runtime import (
     _load_model,
     _on_codec_device_change,
     _on_model_device_change,
+    _peek_meanflow_from_checkpoint,
     _peek_model_version_from_checkpoint,
     _precision_choices_for_device,
     _resolve_checkpoint_path_infer,
@@ -322,6 +323,14 @@ def build_inference_tab():
 
         # ── CFG設定 ─────────────────────────────────────────────
         with gr.Accordion("⚙️ CFG設定", open=False):
+            # MeanFlowckpt選択時に表示される説明（Phase A3: 焼き込みCFGのため無効化）。
+            meanflow_note = gr.Markdown(
+                "> ⚠️ 選択中のチェックポイントは **MeanFlow** 形式で、CFGは学習時に"
+                "焼き込まれています。このパネルのCFG・感情スタイル調整・タイムスケジュール・"
+                "truncation / rescale / 話者KV指定はランタイム引数としては**無効**です"
+                "（エンジン側でも無視されます）。通常どおり生成できます。",
+                visible=False,
+            )
             gr.Markdown(
                 "**CFG（Classifier-Free Guidance）** はモデルが条件（テキスト・話者）をどれだけ"
                 "強く守るかを制御します。値が大きいほど条件に忠実になりますが、高すぎると"
@@ -447,7 +456,16 @@ def build_inference_tab():
         )
         # 絵文字スタイル制御（v4.1）: 入力欄のカーソル位置に絵文字注釈を
         # 挿入するパレット。上流 gradio_app.py のピンポイント移植。
-        build_emoji_palette(infer_text, open=False)
+        # v5チェックポイントでは絵文字機構は存在せず、v5パネルのインラインタグ補助が
+        # 同等機能のため、ckpt選択に応じてパレットと説明表示を切り替える（Phase A3）。
+        emoji_palette = build_emoji_palette(infer_text, open=False)
+        v5_tag_palette_note = gr.Markdown(
+            "🏷️ v5チェックポイントでは絵文字パレットの代わりに、下の "
+            "「🗣️ v5キャプション / continuation / インラインタグ」パネルの "
+            "インラインタグ挿入（`<whisper>…</whisper>` 形式のスコップタグ・`[…]` 形式の"
+            "説明タグ）が同等の機能です。",
+            visible=False,
+        )
         with gr.Accordion("🎨 Caption (Voice Design)", open=False, visible=False) as caption_vd_accordion:
             caption_input_vd = gr.Textbox(
                 label="Caption (Voice Design)",
@@ -677,6 +695,60 @@ def build_inference_tab():
             lambda v: v, inputs=[cfg_scale_speaker], outputs=[style_cfg_speaker],
         )
 
+        # ── ckpt種別ゲーティング（フォーク拡張: Phase A3）──────────────────────
+        # MeanFlow ckptではCFG系・truncation/rescale/話者KV・タイムスケジュール制御は
+        # 学習時に焼き込まれており、エンジン側でも無視される
+        # （v5: request.resolve_guidance / legacy: _resolveのis_meanflow分岐）。
+        # UI側でも同じ判定で先に無効化する（世代を問わず、判定はckptのconfig peek）。
+        _MEANFLOW_GATED = [
+            preset_normal, preset_strong, preset_calm, preset_bright, preset_whisper,
+            style_cfg_text, style_cfg_speaker, style_kv_scale, style_trunc,
+            t_schedule_mode, sway_coeff,
+            cfg_guidance_mode, cfg_scale_text, cfg_scale_speaker,
+            cfg_scale_raw, cfg_min_t, cfg_max_t,
+            rescale_k_raw, rescale_sigma_raw,
+            speaker_kv_min_t_raw, speaker_kv_max_layers_raw,
+            v5_cfg_scale_voice, v5_cfg_scale_style, v5_cfg_scale_tag,
+        ]
+        # ckpt選択時・モデル読み込み時の各ハンドラが返す表示・有効化の更新一覧
+        # （_ckpt_gating_updates の戻り値と outputs の並びは必ず一致させる）。
+        _GATING_OUTPUTS = (
+            [v5_voice_caption, v5_tag_palette_note, emoji_palette, meanflow_note]
+            + _MEANFLOW_GATED
+        )
+
+        def _peek_ckpt_kind(checkpoint) -> tuple[bool, bool]:
+            """ckpt欄の値から (is_v5, is_meanflow) を軽量判定する。判定不能は (False, False)。"""
+            raw = str(checkpoint).strip() if checkpoint else ""
+            if not raw:
+                return False, False
+            try:
+                path = _resolve_checkpoint_path_infer(raw)
+            except Exception:
+                return False, False
+            is_v5 = _peek_model_version_from_checkpoint(path) == "v5"
+            return is_v5, _peek_meanflow_from_checkpoint(path)
+
+        def _ckpt_gating_updates(is_v5: bool, is_meanflow: bool) -> list:
+            """_GATING_OUTPUTS に対応する gr.update の一覧を返す。"""
+            enable = not is_meanflow
+            updates = [
+                # voice_caption は MeanFlow モデルでは engine 側が ValueError で拒否
+                # （_plan_request）。先回りして隠す。
+                gr.update(visible=is_v5 and not is_meanflow),  # v5_voice_caption
+                gr.update(visible=is_v5),                      # v5_tag_palette_note
+                gr.update(visible=not is_v5),                  # emoji_palette
+                gr.update(visible=is_meanflow),                # meanflow_note
+            ]
+            for component in _MEANFLOW_GATED:
+                if component is sway_coeff and not is_meanflow:
+                    # sway は通常 t_schedule ドロップダウンの操作で只有効。再有効化時は
+                    # その操作を待ち、ここで interactive=True にしない。
+                    updates.append(gr.update())
+                else:
+                    updates.append(gr.update(interactive=enable))
+            return updates
+
         hf_dl_btn.click(_download_from_hf, inputs=[hf_repo_id], outputs=[infer_checkpoint, hf_dl_status])
         infer_refresh_btn.click(
             lambda: gr.Dropdown(choices=_scan_checkpoints(), value=(_scan_checkpoints() or [None])[-1]),
@@ -706,12 +778,14 @@ def build_inference_tab():
         codec_device.change(_on_codec_device_change, inputs=[codec_device], outputs=[codec_precision])
 
         def _load_model_ui(checkpoint, model_device, model_precision, codec_device, codec_precision, enable_watermark, lora_adapter, cur_lora_adapter, split_rare_tokens):
-            """モデルロード後にステータス・codec_repo・LoRA互換チェック・v5専用欄の表示を更新。"""
+            """モデルロード後にステータス・codec_repo・LoRA互換チェック・ckpt種別に応じた
+            表示・有効化（v5専用欄 / MeanFlowゲーティング / 絵文字パレット）を更新。"""
             status_text, auto_codec, caption_enabled, pure_voice_design, is_v5 = _load_model(
                 checkpoint, model_device, model_precision,
                 codec_device, codec_precision, enable_watermark, lora_adapter,
                 split_rare_tokens,
             )
+            _, is_meanflow = _peek_ckpt_kind(checkpoint)
             # LoRAアダプタが選択中なら再チェック
             compat_msg = _validate_lora_compat_ui(cur_lora_adapter) if (
                 str(cur_lora_adapter).strip() not in ("", "（なし）")
@@ -723,7 +797,7 @@ def build_inference_tab():
                 gr.update(visible=caption_enabled, open=caption_enabled),
                 gr.update(visible=not pure_voice_design, open=False),
                 gr.update(visible=is_v5, open=is_v5),
-            )
+            ) + _ckpt_gating_updates(is_v5, is_meanflow)
 
         load_model_btn.click(
             _load_model_ui,
@@ -731,24 +805,22 @@ def build_inference_tab():
                     codec_device, codec_precision, enable_watermark,
                     infer_lora_adapter, infer_lora_adapter,
                     v5_split_rare_tokens],
-            outputs=[model_status, infer_codec_repo, infer_lora_compat_status, caption_vd_accordion, infer_ref_accordion, v5_accordion],
+            outputs=[model_status, infer_codec_repo, infer_lora_compat_status, caption_vd_accordion, infer_ref_accordion, v5_accordion] + _GATING_OUTPUTS,
         )
 
         def _on_infer_checkpoint_version_change(checkpoint):
-            """モデルをロードせず、ckpt設定から版数を判定してv5専用欄の表示を切り替える。"""
-            if not checkpoint or not str(checkpoint).strip():
-                return gr.update(visible=False, open=False)
-            is_v5 = (
-                _peek_model_version_from_checkpoint(
-                    _resolve_checkpoint_path_infer(str(checkpoint).strip())
-                ) == "v5"
-            )
-            return gr.update(visible=is_v5, open=is_v5)
+            """モデルをロードせず、ckpt設定から版数とMeanFlow形式を判定して、v5専用欄の
+            表示・MeanFlowで焼き込みCFGになる制御の無効化・絵文字パレットの表示を
+            切り替える（Phase A3。エンジンの無視挙動への先回り）。"""
+            is_v5, is_meanflow = _peek_ckpt_kind(checkpoint)
+            return [
+                gr.update(visible=is_v5, open=is_v5)  # v5_accordion
+            ] + _ckpt_gating_updates(is_v5, is_meanflow)
 
         infer_checkpoint.change(
             _on_infer_checkpoint_version_change,
             inputs=[infer_checkpoint],
-            outputs=[v5_accordion],
+            outputs=[v5_accordion] + _GATING_OUTPUTS,
         )
         unload_model_btn.click(_clear_runtime_cache_ui, outputs=[model_status, caption_vd_accordion, infer_ref_accordion])
         _ui_outputs = _cand_labels + _cand_audios + [out_log, out_timing]

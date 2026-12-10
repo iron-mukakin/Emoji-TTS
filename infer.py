@@ -64,6 +64,11 @@ def _parse_optional_float(value: str) -> float | None:
     return out
 
 
+def _parse_module_list(value: str) -> tuple[str, ...]:
+    """``--lora-disabled-modules`` value: comma-separated module names -> tuple."""
+    return tuple(m.strip() for m in str(value).split(",") if m.strip())
+
+
 def _print_timings(timings: list[tuple[str, float]], total_to_decode: float) -> None:
     print("[timing] ---- post-model-load to decode ----")
     for name, sec in timings:
@@ -182,6 +187,15 @@ def build_parser() -> argparse.ArgumentParser:
             "on v5 (default: disabled; an error for checkpoints with another tokenizer)."
         ),
     )
+    _add_flag(
+        runtime,
+        "enable_watermark",
+        help=(
+            "Apply the SilentCipher watermark to generated audio when the backend is "
+            "available (default: enabled, matching the upstream runtime behavior; "
+            "--no-enable-watermark keeps the audio unmarked)."
+        ),
+    )
 
     text = parser.add_argument_group("text and captions")
     _add(text, "text", required=True)
@@ -208,6 +222,25 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Optional PEFT LoRA adapter directory to load dynamically for this inference run. "
             "The adapter is applied at runtime and is not merged into the base checkpoint."
+        ),
+    )
+    _add(
+        text,
+        "lora_scale",
+        type=float,
+        help=(
+            "Multiplier for the loaded adapter's own per-module scaling "
+            "(1.0 = as saved; a fork extension matching the legacy v1〜v4 runtime)."
+        ),
+    )
+    _add(
+        text,
+        "lora_disabled_modules",
+        type=_parse_module_list,
+        metavar="MODULE[,MODULE...]",
+        help=(
+            "Comma-separated full module names of the loaded adapter to switch off for "
+            "this run (names as in model.named_modules(); a fork extension)."
         ),
     )
 

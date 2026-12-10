@@ -23,7 +23,7 @@ import math
 import secrets
 import threading
 from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -124,6 +124,10 @@ class RuntimeKey:
     # Encode reading text without rare long tokens (see token_split.py). The rule was tuned
     # on v4.1 Small and is not evaluated on v5 yet.
     split_rare_tokens: bool = False
+    # Apply the SilentCipher watermark to finished audio whenever the backend is available.
+    # Upstream v5 does that unconditionally, so the default is True; the flag itself is a
+    # fork extension so the legacy v1〜v4 UI's checkbox has the same effect on v5.
+    enable_watermark: bool = True
 
 
 def _right_pad_cat(tensors: list[torch.Tensor | None]) -> torch.Tensor | None:
@@ -313,6 +317,47 @@ class InferenceRuntime:
         log_fn(msg)
         return disable_adapter()
 
+    @contextmanager
+    def _lora_scale_settings(self, req: SamplingRequest, *, log_fn: LogFn):
+        """Hold the adapter overrides of ``req`` while sampling. Fork extension.
+
+        Upstream v5 always uses the adapter's own scales. This mirrors the legacy v1〜v4
+        ``_apply_lora_settings``: the installed peft has no model-level ``set_scale``, so
+        the per-adapter ``module.scaling`` values (peft's lora_alpha/r result) are
+        snapshotted on entry, multiplied by ``req.lora_scale``, set to 0.0 for the modules
+        named in ``req.lora_disabled_modules``, and restored on exit. Enter this right
+        after :meth:`_select_lora_adapter` so the snapshot holds pristine values.
+        """
+        if req.lora_adapter_dir is None or (
+            float(req.lora_scale) == 1.0 and not req.lora_disabled_modules
+        ):
+            yield
+            return
+        targets: dict[str, torch.nn.Module] = {}
+        snapshot: dict[str, dict[str, float]] = {}
+        for name, module in self.model.named_modules():
+            scaling = getattr(module, "scaling", None)
+            if isinstance(scaling, dict) and scaling:
+                targets[name] = module
+                snapshot[name] = {adapter: float(value) for adapter, value in scaling.items()}
+        if not targets:
+            msg = "warning: lora_scale/lora_disabled_modules set but no LoRA layers were found."
+            log_fn(msg)
+            yield
+            return
+        disabled = set(req.lora_disabled_modules)
+        unknown = sorted(disabled - set(targets))
+        if unknown:
+            log_fn(f"warning: LoRA modules not found and not disabled: {', '.join(unknown)}")
+        for name, module in targets.items():
+            for adapter_name, base in snapshot[name].items():
+                module.scaling[adapter_name] = 0.0 if name in disabled else base * req.lora_scale
+        try:
+            yield
+        finally:
+            for name, module in targets.items():
+                module.scaling.update(snapshot[name])
+
     def _activate_lora_adapter(
         self, resolved_path: str, *, messages: list[str], log_fn: LogFn
     ) -> None:
@@ -387,6 +432,7 @@ class InferenceRuntime:
                 stage_timings=lora_timings,
                 log_fn=log,
             ),
+            self._lora_scale_settings(requests[0], log_fn=log),
             torch.inference_mode(),
         ):
             for plan in plans:
@@ -488,7 +534,7 @@ class InferenceRuntime:
             self.key.model_precision,
             self.key.codec_device,
             self.key.codec_precision,
-            self.watermarker.ready,
+            bool(self.key.enable_watermark) and self.watermarker.ready,
             req.cfg_guidance_mode,
             req.seconds,
             num_steps,
@@ -855,19 +901,20 @@ class InferenceRuntime:
             detail=f" ({plan.decode_mode})",
         )
 
-        if self.watermarker.ready:
-            start = start_timer(self.codec_device)
-            audios = self.watermarker.encode_batch(audios, sample_rate=int(self.codec.sample_rate))
-            _record_stage(
-                [plan], "silentcipher_watermark", elapsed_seconds(start, self.codec_device), log_fn
-            )
-        else:
-            msg = (
-                "warning: SilentCipher watermark is unavailable; generated audio was not "
-                "watermarked."
-            )
-            plan.messages.append(msg)
-            log_fn(msg)
+        if self.key.enable_watermark:
+            if self.watermarker.ready:
+                start = start_timer(self.codec_device)
+                audios = self.watermarker.encode_batch(audios, sample_rate=int(self.codec.sample_rate))
+                _record_stage(
+                    [plan], "silentcipher_watermark", elapsed_seconds(start, self.codec_device), log_fn
+                )
+            else:
+                msg = (
+                    "warning: SilentCipher watermark is unavailable; generated audio was not "
+                    "watermarked."
+                )
+                plan.messages.append(msg)
+                log_fn(msg)
 
         total_to_decode = elapsed_seconds(started, self.model_device, self.codec_device)
         log_fn(f"[runtime] total_to_decode: {total_to_decode:.3f} s")

@@ -157,6 +157,8 @@ def _emoji_palette_html(textbox: gr.Textbox) -> str:
     )
 
 
-def build_emoji_palette(textbox: gr.Textbox, *, open: bool = True) -> None:
-    with gr.Accordion("Emoji Palette", open=open, elem_classes=["emoji-palette"]):
+def build_emoji_palette(textbox: gr.Textbox, *, open: bool = True) -> gr.Accordion:
+    # 生成したアコーディオンを返す（フォーク拡張: 世代に応じた表示切替のハンドル用）。
+    with gr.Accordion("Emoji Palette", open=open, elem_classes=["emoji-palette"]) as accordion:
         gr.HTML(_emoji_palette_html(textbox))
+    return accordion

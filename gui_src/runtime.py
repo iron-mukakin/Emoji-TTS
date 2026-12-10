@@ -198,6 +198,15 @@ def _peek_model_version_from_checkpoint(checkpoint_path: str) -> str | None:
     info = model_version.classify_model_version(cfg)
     return info.key if info is not None else None
 
+def _peek_meanflow_from_checkpoint(checkpoint_path: str) -> bool:
+    """チェックポイント設定がMeanFlow形式（CFG焼き込み済み）ならTrue。判定不能ならFalse。
+    （フォーク拡張: Phase A3のUIゲーティング用。エンジン側 request.resolve_guidance とは
+    独立に、埋め込まれた flow_parameterization だけを軽量に読む。）"""
+    cfg = _peek_checkpoint_config(checkpoint_path)
+    if not cfg:
+        return False
+    return str(cfg.get("flow_parameterization", "")).strip().lower() == "meanflow"
+
 def _build_runtime_key(checkpoint, model_device, model_precision, codec_device, codec_precision, enable_watermark, lora_adapter="（なし）", codec_repo="Aratako/Semantic-DACVAE-Japanese-32dim"):
     checkpoint_path = _resolve_checkpoint_path_infer(checkpoint)
     lora_path = None
@@ -221,12 +230,12 @@ def _build_runtime_key(checkpoint, model_device, model_precision, codec_device, 
     )
 
 def _load_model_v5(checkpoint, model_device, model_precision, codec_device, codec_precision,
-                   split_rare_tokens=False) -> tuple[str, str]:
+                   split_rare_tokens=False, enable_watermark=True) -> tuple[str, str]:
     """v5チェックポイントを上流v5ランタイムでロードする。戻り値: (status_text, codec_repo)。
 
     フォーク拡張: 上流gradioは単一入口だが、フォークはv4以前と共存するため
-    版数ディスパッチのv5側として使う。ウォーターマークは上流仕様どおり
-    利用可能な場合に自動適用される。"""
+    版数ディスパッチのv5側として使う。ウォーターマークは上流では無条件適用だが、
+    フォークでは enable_watermark フラグでレガシーUIと同じ操作系にした（Phase A1）。"""
     info = model_version.version_info("v5")
     checkpoint_path = _resolve_checkpoint_path_infer(str(checkpoint).strip())
     key = V5RuntimeKey(
@@ -237,9 +246,14 @@ def _load_model_v5(checkpoint, model_device, model_precision, codec_device, code
         codec_device=str(codec_device),
         codec_precision=str(codec_precision),
         split_rare_tokens=bool(split_rare_tokens),
+        enable_watermark=bool(enable_watermark),
     )
     _, reloaded = get_v5_cached_runtime(key)
     status = "モデルを読み込みました" if reloaded else "モデルは既にロード済みです（再利用）"
+    watermark_note = (
+        "SilentCipher（有効: 利用可能な場合に適用）" if enable_watermark
+        else "SilentCipher（無効: 適用しません）"
+    )
     status_text = (
         f"{status}\n"
         f"checkpoint: {key.checkpoint}"
@@ -247,7 +261,7 @@ def _load_model_v5(checkpoint, model_device, model_precision, codec_device, code
         f"model_device: {key.model_device} / {key.model_precision}\n"
         f"codec_device: {key.codec_device} / {key.codec_precision}\n"
         f"codec_repo: {key.codec_repo}"
-        "\nwatermark: SilentCipher（v5ランタイムは利用可能な場合自動適用）"
+        f"\nwatermark: {watermark_note}"
         "\ncaption: voice/style分割 / inline tags / continuation 対応"
     )
     return status_text, key.codec_repo
@@ -261,6 +275,7 @@ def _load_model(checkpoint, model_device, model_precision, codec_device, codec_p
         status_text, auto_codec = _load_model_v5(
             checkpoint, model_device, model_precision,
             codec_device, codec_precision, split_rare_tokens,
+            enable_watermark=enable_watermark,
         )
         # v5は上流UIのcaption欄を使うため、legacyのVoiceDesign欄は隠す
         return status_text, auto_codec, False, False, True

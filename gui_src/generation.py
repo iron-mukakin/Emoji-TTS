@@ -82,6 +82,7 @@ def _run_generation(
             codec_device=str(codec_device),
             codec_precision=str(codec_precision),
             split_rare_tokens=bool(v5_split_rare_tokens),
+            enable_watermark=bool(enable_watermark),
         )
         # v5のLoRAはSamplingRequest.lora_adapterでアダプタ単位に適用する
         _v5_lora_path = None
@@ -190,9 +191,16 @@ def _run_generation(
     if not _is_v5 and runtime_key.lora_path:
         all_detail_lines.append(f"lora: {Path(runtime_key.lora_path).name}")
     elif _is_v5 and _v5_lora_path:
-        all_detail_lines.append(f"lora: {Path(_v5_lora_path).name}（v5: アダプタ内蔵のスケールが使用されます）")
-    if _is_v5 and not enable_watermark:
-        all_detail_lines.append("info: v5ランタイムはウォーターマークを自動適用します（利用可能な場合。チェックボックスの影響を受けません）")
+        all_detail_lines.append(
+            f"lora: {Path(_v5_lora_path).name} "
+            f"(scale={float(lora_scale)}, disabled={', '.join(lora_disabled_modules) or '無し'})"
+        )
+    if _is_v5:
+        # v5のウォーターマークは上流では無条件だが、フォークでは check box と同じ flag
+        # で制御する（Phase A1）。
+        all_detail_lines.append(
+            "watermark: " + ("有効（利用可能な場合に適用）" if enable_watermark else "無効")
+        )
     last_timing_text = ""
     _save_wav = save_wav_v5 if _is_v5 else save_wav
 
@@ -236,6 +244,9 @@ def _run_generation(
                     t_schedule_mode=str(t_schedule_mode), sway_coeff=float(sway_coeff),
                     trim_tail=True,
                     lora_adapter=_v5_lora_path,
+                    # v5のLoRA scale/無効化はフォーク拡張（レガシーと同じ意味。Phase A2）
+                    lora_scale=float(lora_scale),
+                    lora_disabled_modules=lora_disabled_modules,
                 ),
                 log_fn=stdout_log,
             )

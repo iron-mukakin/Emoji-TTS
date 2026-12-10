@@ -116,6 +116,26 @@ class InferCliTests(unittest.TestCase):
         self.assertEqual(key.model_precision, "bf16")
         self.assertIs(key.split_rare_tokens, True)
 
+    def test_watermark_and_lora_override_options_reach_the_fields(self):
+        # フォーク拡張 Phase A1/A2。既定は上流 v5 と同じ: watermark 適用あり、LoRA 上書きなし。
+        key, request = self.run_cli()
+        self.assertIs(key.enable_watermark, True)
+        self.assertEqual(request.lora_scale, 1.0)
+        self.assertEqual(request.lora_disabled_modules, ())
+        key, request = self.run_cli(
+            "--no-enable-watermark",
+            "--lora-scale",
+            "0.5",
+            "--lora-disabled-modules",
+            "model.layers.0.q_proj, model.k_proj",
+        )
+        self.assertIs(key.enable_watermark, False)
+        self.assertEqual(request.lora_scale, 0.5)
+        # 空白を除いたカンマ区切りをそのままタプルにする（名前は named_modules のもの）。
+        self.assertEqual(
+            request.lora_disabled_modules, ("model.layers.0.q_proj", "model.k_proj")
+        )
+
     def test_every_option_sets_one_field_and_every_field_has_an_option(self):
         args = infer.build_parser().parse_args(["--checkpoint", "x", "--text", "hi"])
         self.assertEqual(infer.unmapped_names(args), set())

@@ -68,8 +68,9 @@ def _run_create_speaker(
     # checkpoint / device / precision の一致確認（codec_repo はキャッシュから自動使用）
     try:
         if _spk_generation == "v5":
-            # v5 の RuntimeKey にはウォーターマーク・LoRA・compile フィールドが無い
-            # （推論タブの _load_model_v5 と同じ組み立て）。
+            # v5 の RuntimeKey にもウォーターマークフィールドがあるが、照合するのは下記の
+            # 共通フィールドのみ（このパネルにウォーターマーク指定は無いため既定値のまま）。
+            # （組み立て自体は推論タブの _load_model_v5 と同じ。）
             runtime_key = V5RuntimeKey(
                 checkpoint=_resolve_checkpoint_path_infer(_ckpt_raw),
                 model_device=str(model_device),

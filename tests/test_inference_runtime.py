@@ -39,7 +39,8 @@ class RuntimeTests(unittest.TestCase):
 
         runtime._infer_lock = threading.RLock()
         runtime.key = SimpleNamespace(
-            model_device="cpu", model_precision="fp32", codec_device="cpu", codec_precision="fp32"
+            model_device="cpu", model_precision="fp32", codec_device="cpu", codec_precision="fp32",
+            enable_watermark=True,
         )
         runtime.codec_device = torch.device("cpu")
         runtime._select_lora_adapter = lambda *args, **kwargs: nullcontext()
@@ -326,3 +327,116 @@ class RequestValidationTests(unittest.TestCase):
         adapter = SamplingRequest(text="a", lora_adapter=" adapters/a ")
         self.assertEqual(adapter.lora_adapter_dir, "adapters/a")
         self.assertNotEqual(batch_compatibility_key(adapter), base)
+
+    def test_lora_overrides_are_part_of_the_batch_key(self):
+        # フォーク拡張 Phase A2: scale/無効化はサンプラ共有設定なので batch キーに入る。
+        base = batch_compatibility_key(SamplingRequest(text="a"))
+        self.assertNotEqual(batch_compatibility_key(SamplingRequest(text="a", lora_scale=0.5)), base)
+        self.assertNotEqual(
+            batch_compatibility_key(SamplingRequest(text="a", lora_disabled_modules=("b", "a"))),
+            base,
+        )
+        # 名前の列挙順はキーに影響しない。既定値（1.0 / 空）は base と同値のまま。
+        self.assertEqual(
+            batch_compatibility_key(SamplingRequest(text="a", lora_disabled_modules=("a", "b"))),
+            batch_compatibility_key(SamplingRequest(text="a", lora_disabled_modules=("b", "a"))),
+        )
+        self.assertEqual(batch_compatibility_key(SamplingRequest(text="a", lora_scale=1.0)), base)
+
+
+class WatermarkFlagTests(unittest.TestCase):
+    """フォーク拡張 Phase A1: RuntimeKey.enable_watermark が watermark 適用を決める。
+
+    上流 v5 の無条件適用は既定値 True で保持され、ready 条件はそのまま残る。"""
+
+    def _finish(self, *, enable_watermark: bool, ready: bool):
+        runtime = object.__new__(InferenceRuntime)
+        runtime.model_device = torch.device("cpu")
+        runtime.codec_device = torch.device("cpu")
+        runtime.key = SimpleNamespace(enable_watermark=enable_watermark)
+        encoded = []
+
+        def encode_batch(audios, sample_rate):
+            encoded.append(int(sample_rate))
+            return [audio + 1.0 for audio in audios]
+
+        runtime.watermarker = SimpleNamespace(ready=ready, encode_batch=encode_batch)
+        runtime.codec = SimpleNamespace(sample_rate=50)
+        runtime._decode_candidates = lambda plan, latents: [latents.reshape(1, -1)]
+        plan = SimpleNamespace(
+            target_frames=1, decode_mode="sequential", stage_timings=[], messages=[], used_seed=5
+        )
+        logs = []
+        result = runtime._finish_request(
+            plan, torch.ones(1, 1, 4), started=0.0, log_fn=logs.append
+        )
+        return result, encoded, logs
+
+    def test_enabled_and_ready_marks_the_audio(self):
+        result, encoded, _ = self._finish(enable_watermark=True, ready=True)
+        self.assertEqual(encoded, [50])
+        self.assertTrue((result.audio == 2.0).all())
+        self.assertIn("silentcipher_watermark", [name for name, _ in result.stage_timings])
+
+    def test_disabled_never_calls_the_watermarker(self):
+        result, encoded, logs = self._finish(enable_watermark=False, ready=True)
+        self.assertEqual(encoded, [])
+        self.assertTrue((result.audio == 1.0).all())
+        self.assertNotIn("silentcipher_watermark", [name for name, _ in result.stage_timings])
+        self.assertFalse(any("watermark" in message for message in logs))
+
+    def test_enabled_but_unready_keeps_the_unavailable_warning(self):
+        result, encoded, logs = self._finish(enable_watermark=True, ready=False)
+        self.assertEqual(encoded, [])
+        self.assertTrue((result.audio == 1.0).all())
+        self.assertTrue(any("watermark is unavailable" in message for message in logs))
+
+
+class LoRAScaleSettingsTests(unittest.TestCase):
+    """フォーク拡張 Phase A2: v5 の per-request LoRA scale/無効化（legacy と同じ意味）。
+
+    peft の set_scale が無いため module.scaling（adapter名→値）のスナップショットで
+    適用・復元する。値は peft が設定した値への乗数であり絶対値ではない。"""
+
+    class Scaled(torch.nn.Module):
+        def __init__(self, scale: float):
+            super().__init__()
+            self.scaling = {"default": scale}
+
+    def _model(self):
+        holder = torch.nn.Module()
+        holder.q_proj = self.Scaled(2.0)
+        holder.k_proj = self.Scaled(4.0)
+        return holder
+
+    def test_scale_multiplies_and_disabled_zeroes_then_restore(self):
+        model = self._model()
+        runtime = object.__new__(InferenceRuntime)
+        runtime.model = model
+        logs: list[str] = []
+        req = SamplingRequest(
+            text="hi", lora_adapter="dir", lora_scale=0.5,
+            lora_disabled_modules=("q_proj", "no.such.module"),
+        )
+        with runtime._lora_scale_settings(req, log_fn=logs.append):
+            self.assertEqual(model.q_proj.scaling, {"default": 0.0})
+            self.assertEqual(model.k_proj.scaling, {"default": 2.0})
+        # 抜けたらスナップショット（peft 既定値）へ戻る。
+        self.assertEqual(model.q_proj.scaling, {"default": 2.0})
+        self.assertEqual(model.k_proj.scaling, {"default": 4.0})
+        # 存在しないモジュール名は警告するだけ。
+        self.assertTrue(any("no.such.module" in message for message in logs))
+
+    def test_defaults_and_no_adapter_are_no_ops(self):
+        model = self._model()
+        runtime = object.__new__(InferenceRuntime)
+        runtime.model = model
+        logs: list[str] = []
+        plain = SamplingRequest(text="hi", lora_adapter="dir")
+        with runtime._lora_scale_settings(plain, log_fn=logs.append):
+            self.assertEqual(model.q_proj.scaling, {"default": 2.0})
+        with runtime._lora_scale_settings(
+            SamplingRequest(text="hi", lora_scale=0.5), log_fn=logs.append
+        ):
+            self.assertEqual(model.k_proj.scaling, {"default": 4.0})
+        self.assertEqual(logs, [])
