@@ -1,0 +1,79 @@
+# Irodori-TTS v2 (500m) 全量学習プリセット（VRAM 12GB 安全側・暫定値）。
+# v2 = latent_dim 32 / llm-jp-3-150m テキストエンコーダ、Duration Predictor・caption 無し。
+# マニフェストは model_v2 モードで準備されたものを使うこと。
+#
+# 元は上流の大規模データセット向け（configs/old_preset/train_500m_v2.yaml、batch 80）。
+# 個人PC向けに batch を下げた値にしてある。詰め方: VRAM に余裕があれば
+# batch_size を増やし、grad_accum を下げる（実効バッチ 16 前後が目安）。
+model:
+  latent_dim: 32
+  latent_patch_size: 1
+  text_vocab_size: 99574
+  text_tokenizer_repo: llm-jp/llm-jp-3-150m
+  model_dim: 1280
+  num_layers: 12
+  num_heads: 20
+  mlp_ratio: 2.875
+  text_mlp_ratio: 2.6
+  speaker_mlp_ratio: 2.6
+  text_dim: 512
+  text_layers: 10
+  text_heads: 8
+  speaker_dim: 768
+  speaker_layers: 8
+  speaker_heads: 12
+  speaker_patch_size: 1
+  timestep_embed_dim: 512
+  adaln_rank: 192
+
+train:
+  # ── バッチ・勾配蓄積（12GB 安全側。実効バッチ=16）────────────
+  batch_size: 4
+  gradient_accumulation_steps: 4
+  # 余裕があれば false にすると速くなる。
+  gradient_checkpointing: true
+
+  # ── DataLoader ───────────────────────────────────────────────
+  num_workers: 4
+  dataloader_persistent_workers: true
+  dataloader_prefetch_factor: 2
+
+  allow_tf32: true
+  compile_model: false
+  precision: bf16
+
+  optimizer: muon
+  muon_momentum: 0.95
+  learning_rate: 0.0001
+  weight_decay: 0.01
+
+  # ── スケジューラ（上流の大規模スケジュール。個人データなら
+  #    max_steps を数千〜1万、warmup/stable をそれに合わせて縮める）──
+  lr_scheduler: wsd
+  warmup_steps: 1000
+  stable_steps: 44000
+  min_lr_scale: 0.01
+  max_steps: 50000
+
+  max_text_len: 256
+  text_condition_dropout: 0.1
+  speaker_condition_dropout: 0.1
+  timestep_stratified: true
+  max_latent_steps: 750
+  fixed_target_latent_steps: 750
+  fixed_target_full_mask: true
+
+  log_every: 100
+  save_every: 1000
+  checkpoint_best_n: 5
+  wandb_enabled: false
+  wandb_project:
+  wandb_entity:
+  wandb_run_name:
+  wandb_mode: online
+  ddp_find_unused_parameters: false
+
+  # 大規模データセット向けの値。小さいデータセットでは 0.0 のままか 0.1 程度に。
+  valid_ratio: 0.0
+  valid_every: 1000
+  seed: 0

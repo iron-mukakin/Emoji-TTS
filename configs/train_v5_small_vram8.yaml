@@ -1,0 +1,116 @@
+# Irodori-TTS v5 Small — VRAM 8GB 向けテンプレート（注意: 全量学習は 8GB では不可）。
+#
+# 実測根拠: v5 Small の全量学習は fp32 保持の weight+grad+optimizer state だけで
+# 静的下限 ≈ 11.0GiB かかる（16GB 実測。train_v5_small_vram16.yaml のコメント参照）。
+# 8GB の GPU ではこの下限が収まらないため、全量学習は原理的に不可能。
+# 8GB で v5 Small を学習する場合は LoRA 学習プリセット
+# （lora_v5_small_vram8.yaml）を使うこと。
+#
+# このファイルの用途: 8GB 環境でパイプライン全体（データ準備〜数ステップ学習〜
+# メトリクスログ・診断ログ）が通るかを確認するスモークテスト用。
+# 学習そのものには使わない（max_steps が小さい値にしてある）。
+model:
+  latent_dim: 32
+  text_vocab_size: 102400
+  # Scoped style tags, appended to the backbone vocabulary in this order.
+  text_special_tokens:
+    - "<whisper>"
+    - "</whisper>"
+    - "<emphasis>"
+    - "</emphasis>"
+    - "<soft>"
+    - "</soft>"
+    - "<fast>"
+    - "</fast>"
+    - "<slow>"
+    - "</slow>"
+    - "<stress>"
+    - "</stress>"
+    - "<forceful>"
+    - "</forceful>"
+  # Pretrained backbone of the text encoder and of the caption encoder.
+  text_tokenizer_repo: sbintuitions/modernbert-ja-310m
+  text_encoder_revision: 77675fc96a7e445e982e2ba90246b816efc74ec6
+  text_add_bos: true
+  pretrained_projector_hidden_ratio: 2.0
+  pretrained_projector_dropout: 0.0
+  model_dim: 1280
+  num_layers: 12
+  num_heads: 20
+  mlp_ratio: 2.875
+  speaker_mlp_ratio: 2.6
+  text_dim: 512
+  speaker_dim: 768
+  speaker_layers: 8
+  speaker_heads: 12
+  speaker_patch_size: 4
+  timestep_embed_dim: 512
+  adaln_rank: 192
+  caption_dim: 512
+  use_duration_predictor: false
+  duration_hidden_dim: 1024
+  duration_layers: 3
+  duration_dropout: 0.1
+  duration_token_init_frames: 8.2
+  duration_bracket_init_frames: 13.0
+  prefix_dim: 768
+  prefix_layers: 8
+  prefix_heads: 12
+  prefix_mlp_ratio: 2.6
+  prefix_patch_size: 4
+train:
+  train_mode: rf
+  batch_size: 1
+  gradient_accumulation_steps: 1
+  num_workers: 2
+  dataloader_persistent_workers: false
+  dataloader_prefetch_factor: 2
+  allow_tf32: true
+  compile_model: false
+  precision: bf16
+  gradient_checkpointing: true
+  gradient_checkpointing_store_every: 0
+  optimizer: muon
+  muon_momentum: 0.95
+  learning_rate: 0.0001
+  pretrained_text_encoder_learning_rate: 1.0e-05
+  weight_decay: 0.01
+  lr_scheduler: wsd
+  warmup_steps: 2
+  stable_steps: 4
+  min_lr_scale: 0.01
+  # スモークテスト用の小さな値。
+  max_steps: 10
+  max_text_len: 192
+  max_voice_len: 192
+  max_style_len: 192
+  text_condition_dropout: 0.1
+  tag_dropout: 0.1
+  speaker_condition_dropout: 0.1
+  voice_probability_with_reference: 0.25
+  voice_condition_dropout: 0.1
+  style_condition_dropout: 0.1
+  style_condition_dropout_tagged: 0.3
+  ref_min_seconds: 1.0
+  ref_max_seconds: 10.0
+  duration_loss_weight: 1.0
+  duration_huber_delta: 0.1
+  log_every: 1
+  save_every: 0
+  wandb_enabled: false
+  wandb_project: null
+  wandb_entity: null
+  wandb_run_name: null
+  wandb_mode: online
+  ddp_find_unused_parameters: false
+  valid_ratio: 0.0
+  valid_every: 0
+  seed: 0
+sampling:
+  max_clip_frames: 300
+  max_prefix_frames: 300
+  min_frames: 25
+  full_probability: 0.9
+  start_probability: 0.1
+  target_max_probability: 0.5
+  prefix_max_probability: 0.5

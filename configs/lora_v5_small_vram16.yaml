@@ -1,0 +1,43 @@
+# LoRA学習プリセット: Irodori-TTS v5 Small 向け（VRAM 16GB・暫定値）。
+# Gradio の LoRA学習タブ「プリセット読み込み」で利用可能。
+# ベースモデルは UI で checkpoints/Aratako_Irodori-TTS-v5-Small/model.safetensors を選択。
+#
+# 実測根拠: ベース凍結の LoRA は fp32 weight+grad+optimizer state ≈ 11GiB の全量学習と
+# 違い、ベース bf16 ≈ 2.4GiB + _ADAPTER_( trainable ≈ 33M ) の枠で学習できる
+# （2026-12-10 00:54 の LoRA 実行ログで batch既定値のまま完動）。
+# batch_size は VRAM に応じて: 16GB=8 / 12GB=4 / 8GB=2（grad_checkpoint 併用）。
+# OOM 場合は batch_size を半減、resources= 行（--resource-logging）で空きを見て増やす。
+# target_modules/modules_to_save = auto は v5 の上流既定
+# （diffusion attention 限定 LoRA + Duration Predictor があれば全パラメータ学習）に解決される。
+lora:
+  lora_rank: 16
+  lora_alpha: 32.0
+  lora_dropout: 0.0
+  model_version: v5
+  target_modules: auto
+  modules_to_save: auto
+  save_mode: EMAのみ
+  attention_backend: sdpa
+  use_early_stopping: false
+  es_patience: 3
+  es_min_delta: 0.01
+  use_ema: true
+  ema_decay: 0.9999
+  batch_size: 8
+  grad_accum: 2
+  lr: 0.0001
+  optimizer: adamw
+  lr_scheduler: none
+  warmup_steps: 0
+  max_steps: 1500
+  save_every: 200
+  log_every: 10
+  valid_ratio: 0.0
+  valid_every: 100
+  wandb_enabled: false
+  wandb_project: ''
+  wandb_run_name: ''
+  seed: 0
+  grad_checkpoint: false
+  grad_ckpt_store_every: 0
+  resource_logging: true

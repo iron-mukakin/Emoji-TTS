@@ -1,3 +1,10 @@
+# Irodori-TTS v1 全量学習プリセット（VRAM 12GB 安全側・暫定値）。
+# v1 = latent_dim 128 / llm-jp-3-150m テキストエンコーダ（v2 以降の dim32 とは非互換）。
+# マニフェストは model_v1 モードで準備されたものを使うこと。
+#
+# 設定は 16GB 環境向け旧プリセット（configs/old_preset/train_v1.yaml）から
+# 12GB でも動くよう batch を下げ、勾配チェックポイントを有効化したもの。
+# 詰め方: 学習ログの step 進行と VRAM 使用状況を見て batch_size を段階的に増やす。
 model:
   latent_dim: 128
   latent_patch_size: 1
@@ -20,16 +27,10 @@ model:
   adaln_rank: 192
 
 train:
-  # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  # 50件データ / RTX 5060 Ti VRAM 16GB 向け最適設定
-  # 推定学習時間: 約30〜60分 (grad_checkpoint使用時)
-  # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-  # ── バッチ・勾配蓄積 ──────────────────────────────────────────
-  # 50件 ÷ batch_size=4 = 12step/epoch
-  # gradient_accumulation=2 で実効バッチ=8を確保
-  batch_size: 2
-  gradient_accumulation_steps: 2
+  # ── バッチ・勾配蓄積（12GB 安全側。実効バッチ=4）──────────────
+  batch_size: 1
+  gradient_accumulation_steps: 4
+  gradient_checkpointing: true
 
   # ── DataLoader ───────────────────────────────────────────────
   num_workers: 4
@@ -47,21 +48,17 @@ train:
   learning_rate: 0.0003
   weight_decay: 0.01
 
-  # ── スケジューラ ──────────────────────────────────────────────
-  # max_steps=3000に合わせた比率
-  # warmup 10%=300step / stable 70%=2100step / decay 20%=600step
+  # ── スケジューラ（max_steps=3000 基準。データ量に合わせて変える）──
   lr_scheduler: wsd
   warmup_steps: 300
   stable_steps: 2100
   min_lr_scale: 0.01
 
-  # ── 学習ステップ ─────────────────────────────────────────────
-  # 50件×約60epoch=3000step (約30〜60分)
+  # ── 学習スケール ─────────────────────────────────────────────
   max_steps: 3000
   max_text_len: 256
 
-  # ── Conditioning dropout ─────────────────────────────────────
-  # 小データ過学習防止のため高めに設定
+  # ── Conditioning dropout（小データ過学習防止のため高めに設定）──
   text_condition_dropout: 0.15
   speaker_condition_dropout: 0.15
   timestep_stratified: true
@@ -75,18 +72,15 @@ train:
   log_every: 10
   save_every: 100
 
-  # ── W&B ──────────────────────────────────────────────────────
   wandb_enabled: false
   wandb_project:
   wandb_entity:
   wandb_run_name:
   wandb_mode: online
 
-  # ── DDP ──────────────────────────────────────────────────────
   ddp_find_unused_parameters: false
 
   # ── バリデーション ────────────────────────────────────────────
-  # 50件の10%=5件をバリデーション用に確保
   valid_ratio: 0.1
   valid_every: 100
 

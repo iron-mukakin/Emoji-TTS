@@ -1,0 +1,38 @@
+# LoRA学習プリセット: Irodori-TTS-v4-Large 向け（VRAM 12GB 安全側・暫定値）。
+# Gradio の LoRA学習タブ「プリセット読み込み」で利用可能。
+# ベースモデルは UI で checkpoints/Irodori-TTS-v4-Large/model.safetensors を選択。
+# v4-Large はベースが大きいため、12GB では batch を小さめにし勾配チェックポイントを
+# 有効にしてある。OOM 場合は batch_size を半減（grad_accum を倍）すること。
+lora:
+  lora_rank: 16
+  lora_alpha: 32.0
+  lora_dropout: 0.05
+  model_version: v4
+  # auto = v4 既定（拡散ブロック attention 限定 LoRA + Duration Predictor 学習）。
+  target_modules: auto
+  modules_to_save: auto
+  save_mode: EMAのみ
+  attention_backend: sdpa
+  use_early_stopping: false
+  es_patience: 3
+  es_min_delta: 0.01
+  use_ema: true
+  ema_decay: 0.9999
+  batch_size: 2
+  grad_accum: 4
+  lr: 0.0001
+  optimizer: adamw
+  lr_scheduler: none
+  warmup_steps: 0
+  max_steps: 1500
+  save_every: 200
+  log_every: 10
+  valid_ratio: 0.0
+  valid_every: 100
+  wandb_enabled: false
+  wandb_project: ''
+  wandb_run_name: ''
+  seed: 0
+  grad_checkpoint: true
+  grad_ckpt_store_every: 0
+  resource_logging: true

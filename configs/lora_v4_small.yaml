@@ -1,0 +1,38 @@
+# LoRA学習プリセット: Irodori-TTS-v4-Small / v4.1-Small 向け（VRAM 12GB 安全側・暫定値）。
+# Gradio の LoRA学習タブ「プリセット読み込み」で利用可能。
+# ベースモデルは UI で checkpoints/Irodori-TTS-v4.1-Small/model.safetensors を選択。
+# target_modules/modules_to_save = auto は v4 の既定値（拡散ブロック attention 限定の
+# LoRA + Duration Predictor を一緒に学習）に解決される。テキストエンコーダも学習対象に
+# したい場合は modules_to_save を pretrained_text_backbone,duration_predictor に変える。
+lora:
+  lora_rank: 16
+  lora_alpha: 32.0
+  lora_dropout: 0.05
+  model_version: v4
+  target_modules: auto
+  modules_to_save: auto
+  save_mode: EMAのみ
+  attention_backend: sdpa
+  use_early_stopping: false
+  es_patience: 3
+  es_min_delta: 0.01
+  use_ema: true
+  ema_decay: 0.9999
+  batch_size: 4
+  grad_accum: 2
+  lr: 0.0001
+  optimizer: adamw
+  lr_scheduler: none
+  warmup_steps: 0
+  max_steps: 1500
+  save_every: 200
+  log_every: 10
+  valid_ratio: 0.0
+  valid_every: 100
+  wandb_enabled: false
+  wandb_project: ''
+  wandb_run_name: ''
+  seed: 0
+  grad_checkpoint: false
+  grad_ckpt_store_every: 0
+  resource_logging: true

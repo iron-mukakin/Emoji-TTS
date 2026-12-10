@@ -94,7 +94,7 @@ LOGS_DIR         = BASE_DIR / "logs"
 OUTPUTS_DIR      = BASE_DIR / "outputs_gradio"
 LORA_DIR         = BASE_DIR / "lora"
 DEFAULT_HF_REPO  = "Aratako/Irodori-TTS-v4.1-Small"
-DEFAULT_CONFIG   = "train_v5_small.yaml"
+DEFAULT_CONFIG   = "train_v5_small_vram16.yaml"
 DEFAULT_PREPARE_CODEC_REPO = "Aratako/Semantic-DACVAE-Japanese-32dim"
 PREPARE_CODEC_REPO_CHOICES = [
     "Aratako/Semantic-DACVAE-Japanese-32dim",  # v2/v3/v4 (dim32)
@@ -5437,12 +5437,35 @@ def build_ui() -> gr.Blocks:
                                                  info="この間隔でloss/lrをログ出力→グラフに反映。ファイル保存とは無関係。")
                         t_save_every = gr.Number(label="チェックポイント保存間隔（ステップ数）", value=_v("save_every", 100), precision=0)
 
-                with gr.Accordion("📊 ローカルメトリクスログ設定", open=False):
+                # ローカルメトリクスログ設定は世代ごとに別のセットを表示する (v2.62)。
+                # 「モデル世代（学習対象）」の選択でこの2つのアコーディオンの表示を切り替える。
+                # デフォルト選択が v5 なので、レガシー側は初期状態で非表示。
+                # （表示切替でも _train_exec_inputs の入力順序・値は変わらない。）
+                with gr.Accordion("📊 ローカルメトリクスログ設定（レガシー v1〜v4）", open=False,
+                                  visible=False) as t_legacy_metrics_acc:
                     gr.Markdown("*有効化するとlogsフォルダに`metrics_log.jsonl`を書き出し、GUI上のグラフにリアルタイム反映します（クラウド不要）。*")
                     with gr.Row():
                         t_wandb_enabled  = gr.Checkbox(label="ローカルメトリクスログを有効化", value=_v("wandb_enabled", False))
                     t_wandb_project  = gr.Textbox(value=_v("wandb_project", "") or "", visible=False)
                     t_wandb_run_name = gr.Textbox(value=_v("wandb_run_name", "") or "", visible=False)
+
+                with gr.Accordion("📊 ローカルメトリクスログ・検証ログ設定（v5）", open=False,
+                                  visible=True) as t_v5_metrics_acc:
+                    gr.Markdown(
+                        "*v5 Small の学習用ログ設定。メトリクスログは学習stepごとのloss/lrなどを"
+                        "`logs/metrics_log.jsonl`へ書き出し、GUI上のグラフにリアルタイム反映します"
+                        "（クラウド不要）。診断ログはVRAM使用量・step時間・パラメータ数を学習ログへ記録します。*"
+                    )
+                    with gr.Row():
+                        t_metrics_log = gr.Checkbox(
+                            label="ローカルメトリクスログ（logs/metrics_log.jsonl・グラフ表示に使用）",
+                            value=True,
+                        )
+                        t_resource_logging = gr.Checkbox(
+                            label="検証ログ（診断ログ: VRAM・実行時間・パラメータ数）",
+                            value=True,
+                            info="学習ログにVRAM使用量・step時間を記録します。グラフには影響しません。",
+                        )
 
                 with gr.Accordion("✅ バリデーション設定", open=False):
                     gr.Markdown("*valid_ratioを0より大きくするとバリデーションlossを監視できます。early_stoppingには必須。*")
@@ -5461,7 +5484,7 @@ def build_ui() -> gr.Blocks:
                         t_ema_decay= gr.Number(label="EMA減衰率（0に近いほど追従速度が速い）", value=0.9999)
                     t_seed = gr.Number(label="乱数シード（再現性のために固定推奨）", value=_v("seed", 0), precision=0)
 
-                with gr.Accordion("🎙️ v5専用オプション（voice/style caption・ログ）", open=False):
+                with gr.Accordion("🎙️ v5専用オプション（voice/style caption・データセット）", open=False):
                     gr.Markdown(
                         "*v5 Small の学習のみに適用されます（レガシー学習では無視）。"
                         "数値を空欄にするとプリセット（YAML）の値を使用します。*"
@@ -5513,16 +5536,6 @@ def build_ui() -> gr.Blocks:
                             label="dataloader_cuda_prefetch（潜在特徴のGPU転送前倒し）",
                             value=bool(_v("dataloader_cuda_prefetch",
                                          v5_defaults.get("dataloader_cuda_prefetch", False))),
-                        )
-                    with gr.Row():
-                        t_metrics_log = gr.Checkbox(
-                            label="ローカルメトリクスログ（logs/metrics_log.jsonl・グラフ表示に使用）",
-                            value=True,
-                        )
-                        t_resource_logging = gr.Checkbox(
-                            label="診断ログ（VRAM・実行時間・パラメータ数）",
-                            value=True,
-                            info="学習ログにVRAM使用量・step時間を記録します。グラフには影響しません。",
                         )
 
                 gr.Markdown("### 📋 実行コマンドプレビュー")
@@ -5712,6 +5725,20 @@ def build_ui() -> gr.Blocks:
                               num_gpus, train_attention_backend,
                               train_model_version, t_metrics_log, t_resource_logging]:
                     comp.change(_update_train_cmd, inputs=_train_exec_inputs, outputs=[train_cmd_preview])
+
+                # メトリクスログ系設定の表示を世代選択に連動 (v2.62)。
+                # auto は世代が未確定のため両方表示。表示切替のみで、
+                # _train_exec_inputs 等の入力一覧・値の受け渡しは変化しない。
+                def _toggle_generation_log_ui(model_version_choice):
+                    _choice = str(model_version_choice or "")
+                    return (gr.update(visible=_choice in ("legacy", "auto")),
+                            gr.update(visible=_choice in ("v5", "auto")))
+
+                train_model_version.change(
+                    _toggle_generation_log_ui,
+                    inputs=[train_model_version],
+                    outputs=[t_legacy_metrics_acc, t_v5_metrics_acc],
+                )
 
                 def _load_preset(config_path: str):
                     cfg_all = _load_yaml_config(config_path)

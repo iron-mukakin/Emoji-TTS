@@ -822,5 +822,61 @@ class GradioTrainV5Tests(unittest.TestCase):
                     "v4", "auto", False, 0, True)
 
 
+@unittest.skipUnless(_HAS_GRADIO, "gradio が未インストール")
+class GenerationLogUiToggleTests(unittest.TestCase):
+    """学習タブのメトリクスログ系ウィジェットを世代選択で切り替える配線 (v2.62)。
+
+    build_ui 内のネスト関数なので、ソースガードで不変量を固定する。
+    """
+
+    def setUp(self):
+        import inspect
+
+        import gradio_app
+
+        self.source = inspect.getsource(gradio_app.build_ui)
+
+    def test_generation_specific_metric_log_widgets_exist(self):
+        # レガシー用は初期非表示（既定選択が v5）、v5 用は初期表示。
+        self.assertRegex(
+            self.source,
+            r"visible=False\)\s*as t_legacy_metrics_acc",
+        )
+        self.assertRegex(
+            self.source,
+            r"visible=True\)\s*as t_v5_metrics_acc",
+        )
+        # v5 専用のメトリクスログ・診断ログのチェックボックスは v5 アコーディオン側にある。
+        legacy_at = self.source.index("as t_legacy_metrics_acc")
+        v5_at = self.source.index("as t_v5_metrics_acc")
+        next_section_at = self.source.index("✅ バリデーション設定")
+        self.assertLess(v5_at, next_section_at)
+        for name in ("t_metrics_log", "t_resource_logging"):
+            at = self.source.index(f"{name} = gr.Checkbox")
+            self.assertGreater(at, v5_at, msg=f"{name} は v5 アコーディオン内")
+            self.assertLess(at, next_section_at, msg=f"{name} は v5 アコーディオン内")
+
+    def test_toggle_is_wired_to_generation_dropdown_only_toggles_visibility(self):
+        # 世代ドロップダウンの change に接続され、入力は世代選択のみ、
+        # 出力は 2 つのアコーディオンの表示更新のみ（入力一覧を変えない）。
+        self.assertRegex(
+            self.source,
+            r"train_model_version\.change\(\s*_toggle_generation_log_ui,\s*"
+            r"inputs=\[train_model_version\],\s*"
+            r"outputs=\[t_legacy_metrics_acc, t_v5_metrics_acc\],",
+        )
+        # 切替条件: legacy→レガシーのみ、v5→v5 のみ、auto（未確定）→両方。
+        toggle_src = self.source[self.source.index("def _toggle_generation_log_ui"):]
+        toggle_src = toggle_src[:toggle_src.index("train_model_version.change")]
+        self.assertIn('_choice in ("legacy", "auto")', toggle_src)
+        self.assertIn('_choice in ("v5", "auto")', toggle_src)
+        # 従来の実行コマンド更新配線（世代選択を含む一覧）はそのまま残ること。
+        self.assertRegex(
+            self.source,
+            r"for comp in \[[^\]]*train_model_version[^\]]*\]:\s*"
+            r"comp\.change\(_update_train_cmd, inputs=_train_exec_inputs",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

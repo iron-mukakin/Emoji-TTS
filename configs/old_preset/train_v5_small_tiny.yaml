@@ -1,0 +1,144 @@
+# Irodori-TTS v5 Small: 小規模データ用の診断・スモークテンプレート。
+# 目的: 数ステップで学習パイプライン全体と速度・メモリ診断（resources=/timings= ログ行）を
+# 確認するための設定。数分で終わる値にしてある。本格的な学習には train_v5_small.yaml を
+# 自分のハードウェアに合わせて使うこと。
+#
+# 使い方（CLI 直接実行）:
+#   uv run python train.py --config configs/train_v5_small_tiny.yaml \
+#     --manifest my_manifest/train_manifest.jsonl --output-dir outputs_train
+#   公式チェックポイントから初期化する場合は --init-checkpoint checkpoints/.../model.safetensors を追加。
+#
+# 使い方（Gradio 学習タブ）: このファイルを選ぶと model/sampling はここから使われるが、
+# train の大半は UI の値で上書きされる。数ステップで回すには UI 側も
+# 「最大ステップ数=10」「ログ間隔=1」「batch=1」のように小さい値に揃えること。
+model:
+  latent_dim: 32
+  text_vocab_size: 102400
+  text_special_tokens:
+    - "<whisper>"
+    - "</whisper>"
+    - "<emphasis>"
+    - "</emphasis>"
+    - "<soft>"
+    - "</soft>"
+    - "<fast>"
+    - "</fast>"
+    - "<slow>"
+    - "</slow>"
+    - "<stress>"
+    - "</stress>"
+    - "<forceful>"
+    - "</forceful>"
+  text_tokenizer_repo: sbintuitions/modernbert-ja-310m
+  text_encoder_revision: 77675fc96a7e445e982e2ba90246b816efc74ec6
+  text_add_bos: true
+  pretrained_projector_hidden_ratio: 2.0
+  pretrained_projector_dropout: 0.0
+  model_dim: 1280
+  num_layers: 12
+  num_heads: 20
+  mlp_ratio: 2.875
+  speaker_mlp_ratio: 2.6
+  text_dim: 512
+  speaker_dim: 768
+  speaker_layers: 8
+  speaker_heads: 12
+  speaker_patch_size: 4
+  timestep_embed_dim: 512
+  adaln_rank: 192
+  caption_dim: 512
+  # 学習タブの既定 train_mode='rf' に対応（Duration Predictor なし）。
+  use_duration_predictor: false
+  duration_hidden_dim: 1024
+  duration_layers: 3
+  duration_dropout: 0.1
+  duration_token_init_frames: 8.2
+  duration_bracket_init_frames: 13.0
+  prefix_dim: 768
+  prefix_layers: 8
+  prefix_heads: 12
+  prefix_mlp_ratio: 2.6
+  prefix_patch_size: 4
+train:
+  train_mode: rf
+  # 16GB クラスの GPU でデスクトップアプリと VRAM を共有する前提の小さい値。
+  batch_size: 1
+  gradient_accumulation_steps: 1
+  num_workers: 2
+  dataloader_persistent_workers: false
+  dataloader_prefetch_factor: 4
+  allow_tf32: true
+  compile_model: false
+  precision: bf16
+  # 診断目的では VRAM 側に余裕を残すほうが結果が見えやすい。GPU を他と共有して
+  # resources 行の device_free が小さい場合は true のまま。余裕があれば false で速い。
+  gradient_checkpointing: true
+  gradient_checkpointing_store_every: 0
+  optimizer: muon
+  muon_momentum: 0.95
+  learning_rate: 0.0001
+  pretrained_text_encoder_learning_rate: 1.0e-05
+  weight_decay: 0.01
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  adam_eps: 1.0e-08
+  lr_scheduler: wsd
+  # 数ステップでスケジューラも含めて一通り通すための短いスケジュール。
+  warmup_steps: 2
+  stable_steps: 4
+  min_lr_scale: 0.01
+  max_steps: 10
+  # 短い発話用の上限（診断用。大きな値に戻すとテキスト側の列長も伸びる）。
+  max_text_len: 256
+  max_voice_len: 256
+  max_style_len: 256
+  text_condition_dropout: 0.1
+  tag_dropout: 0.1
+  speaker_condition_dropout: 0.1
+  voice_probability_with_reference: 0.25
+  voice_condition_dropout: 0.1
+  style_condition_dropout: 0.1
+  style_condition_dropout_tagged: 0.3
+  ref_min_seconds: 1.0
+  ref_max_seconds: 30.0
+  duration_loss_weight: 1.0
+  duration_huber_delta: 0.1
+  # 診断ログは毎ステップ出す（resources= と timings= 行が step ごとに見られる）。
+  log_every: 1
+  # 途中保存なし（最終チェックポイントのみ）。
+  save_every: 0
+  wandb_enabled: false
+  wandb_project: null
+  wandb_entity: null
+  wandb_run_name: null
+  ddp_find_unused_parameters: false
+  # 件数が少ないので検証分割は使わない（速度計測を乱さないため）。
+  valid_ratio: 0.0
+  valid_every: 0
+  seed: 0
+  special_token_init:
+    "<whisper>": ["▁whisper"]
+    "</whisper>": ["</", "▁whisper"]
+    "<emphasis>": ["emphasis"]
+    "</emphasis>": ["</", "emphasis"]
+    "<soft>": ["soft"]
+    "</soft>": ["</", "soft"]
+    "<fast>": ["fast"]
+    "</fast>": ["</", "fast"]
+    "<slow>": ["slow"]
+    "</slow>": ["</", "slow"]
+    "<stress>": ["stress"]
+    "</stress>": ["</", "stress"]
+    "<forceful>": ["力強く"]
+    "</forceful>": ["</", "力強く"]
+sampling:
+  # 学習ウィンドウ（latent フレーム）。短いクリップの診断では小さめの上限で十分。
+  # 大きな上限は参考音声（prefix）の列長上限にもなるため、VRAM に余裕がないとき
+  # ここを下げるのが最も直接的な効果を持つ。
+  max_clip_frames: 750
+  max_prefix_frames: 750
+  min_frames: 25
+  full_probability: 0.9
+  start_probability: 0.1
+  target_max_probability: 0.5
+  prefix_max_probability: 0.5

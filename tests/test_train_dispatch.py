@@ -17,11 +17,15 @@ import train
 
 ROOT = Path(__file__).resolve().parents[1]
 V5_CONFIGS = (
-    "train_v5_small.yaml",
-    "train_v5_small_duration.yaml",
-    "train_v5_small_lora.yaml",
-    "train_v5_small_meanflow.yaml",
-    "train_v5_small_speaker_inversion.yaml",
+    "train_v5_small_vram8.yaml",
+    "train_v5_small_vram12.yaml",
+    "train_v5_small_vram16.yaml",
+    "train_v5_small_tiny.yaml",
+    "old_preset/train_v5_small.yaml",
+    "old_preset/train_v5_small_duration.yaml",
+    "old_preset/train_v5_small_lora.yaml",
+    "old_preset/train_v5_small_meanflow.yaml",
+    "old_preset/train_v5_small_speaker_inversion.yaml",
 )
 
 
@@ -37,13 +41,20 @@ class TrainGenerationTests(unittest.TestCase):
     def test_legacy_generation_configs_stay_legacy(self):
         for name, key in (
             ("train_v4_small.yaml", "v4"),
+            ("train_v4_large.yaml", "v4"),
             ("train_v1.yaml", "v1"),
+            ("train_v2.yaml", "v2"),
+            ("train_v3.yaml", "v3"),
+            ("train_v3_voicedesign.yaml", "v3_voicedesign"),
         ):
             info = train._classify_train_generation(["--config", str(ROOT / "configs" / name)])
             self.assertIsNotNone(info, msg=name)
             self.assertEqual(info.key, key, msg=name)
-        # model セクションに世代特徴が無い旧式 config（train_v3.yaml）は未判定 → レガシー経路。
-        self.assertIsNone(train._classify_train_generation(["--config", str(ROOT / "configs" / "train_v3.yaml")]))
+        # model セクションに世代特徴が無い旧式 config（old_preset/train_v3.yaml）は
+        # 未判定 → レガシー経路。
+        self.assertIsNone(
+            train._classify_train_generation(["--config", str(ROOT / "configs" / "old_preset" / "train_v3.yaml")])
+        )
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "v3.yaml"
             path.write_text("model:\n  latent_dim: 32\n  use_duration_predictor: true\n", encoding="utf-8")
@@ -74,7 +85,7 @@ class TrainGenerationTests(unittest.TestCase):
         return chosen[0]
 
     def test_v5_config_delegates_to_upstream_pipeline(self):
-        config = str(ROOT / "configs" / "train_v5_small.yaml")
+        config = str(ROOT / "configs" / "train_v5_small_vram16.yaml")
         self.assertEqual(self._run_main("--config", config, "--manifest", "m.jsonl"), "v5")
 
     def test_legacy_config_and_no_config_use_legacy_main(self):
@@ -100,7 +111,7 @@ class TrainHelpDispatchTests(unittest.TestCase):
         return proc.stdout
 
     def test_v5_config_shows_upstream_v5_options(self):
-        help_text = self.run_help("--config", str(ROOT / "configs" / "train_v5_small.yaml"))
+        help_text = self.run_help("--config", str(ROOT / "configs" / "train_v5_small_vram16.yaml"))
         self.assertIn("--tag-dropout", help_text)
         self.assertNotIn("--max-caption-len", help_text)
 
