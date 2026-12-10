@@ -87,7 +87,7 @@ ignore = [
 "__init__.py" = ["F401"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["irodori_tts"]
+known-first-party = ["irodori_tts", "gui_src"]
 
 [tool.ruff.format]
 quote-style = "double"

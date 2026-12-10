@@ -13,6 +13,8 @@ from pathlib import Path
 
 import yaml
 
+from gui_src import lora_tab as _lora_tab
+from gui_src import paths as _gui_paths
 from irodori_tts import model_version
 from irodori_tts.config import (
     ModelConfig,
@@ -24,15 +26,13 @@ from irodori_tts.config import (
 from irodori_tts.training.cli import RunConfig
 from irodori_tts.training.config_checks import validate_run_config
 
-import gradio_app
-
 ROOT = Path(__file__).resolve().parents[1]
 CONFIGS = ROOT / "configs"
 SKIP_NAMES = {"_train_tmp.yaml"}
 
 
 def _lora_required_keys() -> set[str]:
-    data = gradio_app._lora_config_from_ui(
+    data = _lora_tab._lora_config_from_ui(
         "base", "mani", "out", "run",
         16, 32.0, 0.05, "auto",
         "EMAのみ", "sdpa",
@@ -138,11 +138,9 @@ class PresetFilesTests(unittest.TestCase):
 
     def test_default_config_points_to_existing_root_preset(self):
         # GUI の既定選択が実在する現行プリセットを指していること。
-        import gradio_app
-
-        self.assertTrue((CONFIGS / gradio_app.DEFAULT_CONFIG).is_file(),
-                        msg=gradio_app.DEFAULT_CONFIG)
-        self.assertTrue(gradio_app.DEFAULT_CONFIG.startswith("train_v5_"))
+        self.assertTrue((CONFIGS / _gui_paths.DEFAULT_CONFIG).is_file(),
+                        msg=_gui_paths.DEFAULT_CONFIG)
+        self.assertTrue(_gui_paths.DEFAULT_CONFIG.startswith("train_v5_"))
 
 
 if __name__ == "__main__":

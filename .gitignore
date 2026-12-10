@@ -60,3 +60,13 @@ torch_hub/
 # GUI一時設定（ユーザー入力の復元用。生成物のためコミット対象外）
 gui_setting/*_temp.json
 gui_setting/*.json.tmp
+.tests/
+
+# 実行生成物（GUI・学習が書き出すデータ。以後 push 対象にしない。追跡済みファイルは追跡解除済み、履歴は不変）
+configs/_train_tmp.yaml
+outputs_train/*
+!outputs_train/.gitkeep
+outputs_gradio/
+my_manifest/
+my_dataset/*
+!my_dataset/.gitkeep

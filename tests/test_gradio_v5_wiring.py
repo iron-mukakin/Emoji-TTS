@@ -1,6 +1,8 @@
-"""Gradio GUI の v5 対応配線（データセット列仕様・manifestコマンド生成）。
+"""GUI の v5 対応配線（データセット列仕様・manifestコマンド生成）。
 
-gradio_app の純関数だけを検証する（サーバ起動・ネットワーク無し）。
+gui_src 各モジュールの純関数だけを検証する（サーバ起動・ネットワーク無し）。
+（GUI は gradio_app.py から gui_src/ へ分割済み。旧 gradio_app と同じ名前空間で
+参照できるよう _gui_facade() を使う。）
 """
 
 import importlib.util
@@ -12,11 +14,58 @@ from pathlib import Path
 _HAS_GRADIO = importlib.util.find_spec("gradio") is not None
 
 
+class _Facade:
+    """分割後 gui_src モジュール群を旧 gradio_app と同一の名前空間として扱う互換層。
+
+    読み取りは最初に見つかったモジュールへ委譲し、書き込み（CONFIGS_DIR 等の
+    モジュール属性の張替）は同名を持つ全モジュールへ適用する。これで
+    分割前（単一モジュール）と同じ挙動でテストできる。
+    """
+
+    def __init__(self, *mods):
+        object.__setattr__(self, "_mods", mods)
+
+    def __getattr__(self, name):
+        for m in self._mods:
+            if hasattr(m, name):
+                return getattr(m, name)
+        raise AttributeError(name)
+
+    def __setattr__(self, name, value):
+        hit = False
+        for m in self._mods:
+            if hasattr(m, name):
+                setattr(m, name, value)
+                hit = True
+        if not hit:
+            raise AttributeError(name)
+
+
+def _gui_facade():
+    import gui_src.dataset_tab
+    import gui_src.lora_tab
+    import gui_src.manifest_tab
+    import gui_src.paths
+    import gui_src.runtime
+    import gui_src.scanners
+    import gui_src.train_tab
+
+    return _Facade(
+        gui_src.dataset_tab,
+        gui_src.lora_tab,
+        gui_src.manifest_tab,
+        gui_src.paths,
+        gui_src.runtime,
+        gui_src.scanners,
+        gui_src.train_tab,
+    )
+
+
 def _pm_command(prepare_mode, caption_col="", speaker_col="",
                 dataset="my_dataset/metadata.csv", data_source="local_csv"):
-    import gradio_app
+    from gui_src import manifest_tab
 
-    return gradio_app._build_manifest_command(
+    return manifest_tab._build_manifest_command(
         data_source,
         dataset,
         "train",
@@ -29,9 +78,7 @@ def _pm_command(prepare_mode, caption_col="", speaker_col="",
 @unittest.skipUnless(_HAS_GRADIO, "gradio が未インストール")
 class GradioV5WiringTests(unittest.TestCase):
     def setUp(self):
-        import gradio_app
-
-        self.gradio_app = gradio_app
+        self.gradio_app = _gui_facade()
 
     # --- DSタブ: 列仕様 -----------------------------------------------------------------
 
@@ -235,7 +282,7 @@ def _ui_cfg_values(manifest, output_dir, overrides=None):
     """_config_from_ui の引数（UI値相当）を签名から組み立てる（並び順変更に強い）。"""
     import inspect
 
-    import gradio_app
+    from gui_src import train_tab
 
     values = {
         "batch_size": 1, "grad_accum": 1, "num_workers": 0,
@@ -264,7 +311,7 @@ def _ui_cfg_values(manifest, output_dir, overrides=None):
     }
     if overrides:
         values.update(overrides)
-    sig = inspect.signature(gradio_app._config_from_ui)
+    sig = inspect.signature(train_tab._config_from_ui)
     args = []
     for name in sig.parameters:
         if name == "manifest":
@@ -293,9 +340,7 @@ class _FakePopen:
 @unittest.skipUnless(_HAS_GRADIO, "gradio が未インストール")
 class GradioTrainV5Tests(unittest.TestCase):
     def setUp(self):
-        import gradio_app
-
-        self.gradio_app = gradio_app
+        self.gradio_app = _gui_facade()
 
     def tearDown(self):
         self.gradio_app._TRAIN_PROC = None
@@ -791,8 +836,8 @@ class GradioTrainV5Tests(unittest.TestCase):
             self.assertIn("不一致", ga._lora_generation_mismatch(str(ckpt), "v4"))
             # v5 選択 + v5でないモデル（未存在パスは検証しないので実在ファイルで）
             other = Path(tmp) / "plain.safetensors"
-            from safetensors.torch import save_file as _sf_save
             import torch as _torch
+            from safetensors.torch import save_file as _sf_save
             _sf_save({"dummy": _torch.zeros(1)}, str(other))
             self.assertIn("不一致", ga._lora_generation_mismatch(str(other), "v5"))
             self.assertEqual(ga._lora_generation_mismatch("", "v5"), "")
@@ -832,9 +877,9 @@ class GenerationLogUiToggleTests(unittest.TestCase):
     def setUp(self):
         import inspect
 
-        import gradio_app
+        from gui_src.ui import train as ui_train
 
-        self.source = inspect.getsource(gradio_app.build_ui)
+        self.source = inspect.getsource(ui_train.build_train_tab)
 
     def test_generation_specific_metric_log_widgets_exist(self):
         # レガシー用は初期非表示（既定選択が v5）、v5 用は初期表示。

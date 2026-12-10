@@ -426,10 +426,19 @@ Entry points, in the repository root:
 | --- | --- |
 | `train.py` | Training, all modes |
 | `infer.py` | Command-line inference |
-| `gradio_app.py` | Web UI |
+| `gradio_app.py` | Web UI (thin launcher; the implementation lives in the `gui_src/` package) |
 | `prepare_manifest.py` | Dataset to latents and training manifest |
 | `convert_checkpoint_to_safetensors.py` | Export a training checkpoint or merge a LoRA adapter |
 | `quantize_checkpoint.py` | Quantize an exported checkpoint |
+
+The `gui_src` package holds the Web UI implementation, split from the former
+single-file `gradio_app.py`:
+
+| Module | Implements |
+| --- | --- |
+| `gui_src/app.py` | `build_ui` / `main`: shared header, tab composition, server launch |
+| `gui_src/ui/` | One builder function per GUI tab (layout only) |
+| `gui_src/paths.py` … `gui_src/settings.py` | Per-tab backends: scans, command builders, subprocess management, runtime cache, GUI settings |
 
 The `irodori_tts` package:
 
